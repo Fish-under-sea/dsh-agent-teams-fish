@@ -28,6 +28,10 @@ export interface TeamScheduler {
     kickTeam(workspace: string, teamId: string, captain?: Agent): Promise<void>;
     /** Try to flush fallback mail or give one member one ready task. */
     kickMember(workspace: string, teamId: string, memberName: string, captain?: Agent): Promise<void>;
+    /** Clear a parked open-attempt marker so an explicit resume can wake the member. */
+    clearParkedAttempt(memberId: string): void;
+    /** Mark an already-resumed open attempt as owned so a post-resume kick never rotates its attemptId. */
+    parkAttempt?(memberId: string, attemptId: string): void;
 }
 /** One completed recursive dependency shown to the assignee. */
 export interface DependencyOutput {
@@ -50,6 +54,7 @@ export interface DispatchTicket {
     readonly previousAttempt?: number;
     readonly previousAttemptId?: string;
     readonly previousResult?: Pick<TeamTask, 'output' | 'verdict' | 'findings' | 'changedPaths' | 'acceptanceResults' | 'commandsRun'>;
+    readonly handoffProgress?: TeamTask['handoffProgress'];
     readonly subject: string;
     readonly description?: string;
     readonly teamDescription?: string;

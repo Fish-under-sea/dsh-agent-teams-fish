@@ -22,6 +22,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import type { Agent } from '@deepseek-ai/dsh-agent'
 // Declaration merges make ctx.subagents and ctx.systemPrompt visible.
 import type {} from '@deepseek-ai/dsh-subagent'
 import type {} from '@deepseek-ai/dsh-system-prompt'
@@ -37,12 +38,14 @@ import { installAgentTeamsGestureBoundary, registerAgentTeamsCommand } from './c
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { collectArchivedTeamsActivity, collectTeamsActivity } from './snapshot.ts'
-import { findTeamByCaptain } from './state.ts'
+import { findTeamByCaptain, readTeam } from './state.ts'
+import { listHostModelCatalog, type ModelSwitchRequest } from './members.ts'
+import { RuntimeControlError, type MemberModelChangeInput } from './runtime-control.ts'
 import { leadIdentityOfAsync } from './lineage.ts'
 import { formatProfilesForPrompt, type TeamProfileConfig } from './profiles.ts'
 import { parseToolPolicies, type MemberToolPolicy } from './tool-policies.ts'
 import { installTeamCapabilities } from './capabilities.ts'
-import { agentTeamsSource, observedSessionFormatVersion } from './harness-compat.ts'
+import { agentTeamsSource, memberModelSelectionPolicy, observedSessionFormatVersion } from './harness-compat.ts'
 import { TEAM_TOOL_NAMES } from './tool-names.ts'
 import { artworkCandidates, findCustomArtwork, findPackagedArtwork } from './artwork-source.ts'
 
@@ -52,6 +55,35 @@ import { authenticatedWebRoutes, readJsonRequest, RequestBodyError, writeJsonWit
 const WEB_SERVER_KEYS = ['webServer', 'httpServer'] as const
 /** Workspace registry service key candidates, newest first. */
 const WORKSPACE_KEYS = ['workspaceRegistry', 'workspace'] as const
+
+/**
+ * Native 0.2.1-rc.3+ team-mode service (row id `agent-team`). It owns the
+ * durable per-Session `agentTeam` projection the model menu reads. Fish does
+ * not use its task tools or UI (those rows are disabled; Fish owns both), only
+ * the saved on/off switch, so the model-menu toggle can drive Fish AgentTeams.
+ */
+interface NativeTeamModeService {
+  isEnabled(agent: Agent): boolean
+  setEnabled(agent: Agent, enabled: boolean, signal?: AbortSignal): Promise<void>
+}
+
+/** Resolve the optional native team-mode service without requiring injection. */
+export function nativeTeamMode(ctx: Context): NativeTeamModeService | undefined {
+  // The native team-mode service is optional (older Hosts do not mount it), so
+  // it is intentionally not in `inject`. Reading `ctx.agentTeams` directly
+  // throws "cannot get property ... without inject" during tool-availability
+  // resolution; `ctx.get` is the inject-free lookup for optional services.
+  let get: ((name: string) => unknown) | undefined
+  try {
+    get = (ctx as unknown as { get?: (name: string) => unknown }).get
+  } catch {
+    // A context with a guarded property trap still must not break tool assembly.
+    return undefined
+  }
+  return typeof get === 'function'
+    ? get.call(ctx, 'agentTeams') as NativeTeamModeService | undefined
+    : undefined
+}
 
 export const name = 'agent-teams'
 export const inject = ['tools', 'llm', 'subagents', 'systemPrompt', 'agents']
@@ -85,7 +117,14 @@ export interface Config {
   executionPrompt?: string
   /** Plugin-wide fallback route for unavailable member models. */
   fallback?: import('./profiles.ts').TeamModelFallbackConfig
-  /** Member delegation depth cap (default `0`; `0` forbids delegation entirely). */
+  /**
+   * Member delegation depth cap, relative to the member (default `0`; `0`
+   * forbids delegation entirely; `1` permits a member's direct children). The
+   * Host's absolute subagent depth budget still applies on top of it and is
+   * not raised by this option: a member already occupies Host delegation depth
+   * 1, so one further level needs the Host setting `subagent.maxDepth` to be at
+   * least 2 as well.
+   */
   memberMaxDepth?: number
   /** Team size cap in members (default `8`). */
   maxMembers?: number
@@ -141,8 +180,10 @@ const toolPolicyConfig = z.union([
 export const Config: z<Config> = z.object({
   stateDir: z.string().default('.agent-teams'),
   memberProvider: z.string().default('spawn'),
-  memberModel: z.string(),
-  memberLlmProvider: z.string(),
+  // Optional: when absent, the member route comes from the official subagent
+  // policy (or the captain's current route when no policy was captured).
+  memberModel: z.union([z.string(), z.const(undefined)]),
+  memberLlmProvider: z.union([z.string(), z.const(undefined)]),
   executionPrompt: z.string(),
   fallback: fallbackRouteConfig,
   profiles: z.dict(z.object({
@@ -264,6 +305,8 @@ export async function resolveArtwork(
 }
 
 export function apply(ctx: Context, config: Config): void {
+  /** True when a native team-mode service is present and the switch is on. */
+  const teamEnabled = (agent: Agent): boolean => nativeTeamMode(ctx)?.isEnabled(agent) ?? true
   const resolved: ToolsConfig = {
     stateDir: config.stateDir ?? '.agent-teams',
     memberProvider: config.memberProvider ?? 'spawn',
@@ -274,6 +317,7 @@ export function apply(ctx: Context, config: Config): void {
     memberMaxDepth: config.memberMaxDepth ?? 0,
     maxMembers: config.maxMembers ?? 8,
     profiles: config.profiles ?? {},
+    isTeamEnabled: teamEnabled,
     // Owner configuration is validated once, at mount: an empty or malformed
     // policy must never reach a member creation path.
     toolPolicies: parseToolPolicies(config.toolPolicies),
@@ -295,6 +339,7 @@ export function apply(ctx: Context, config: Config): void {
     stateDir: resolved.stateDir,
     isPendingMember: agentTeamsRuntime.isPendingMember,
     order: config.promptSectionOrder,
+    isTeamEnabled: teamEnabled,
     // Keep the bounded profile directory available without extra tool calls.
     // installTeamCapabilities snapshots this once; no business state rewrites it.
     captainPrompt: () => usageSectionText(TEAM_TOOL_NAMES.join(', '), formatProfilesForPrompt(config.profiles)),
@@ -409,6 +454,96 @@ export function apply(ctx: Context, config: Config): void {
         }
       },
     }), 'agent-teams: halt route')
+
+    // Read-only view of the official subagent allowed-model policy for this
+    // captain session. The plan editor filters its model picker with this so a
+    // member route can only be chosen from the same allowlist the host will
+    // enforce at spawn time.
+    ctx.effect(() => webServer.register({
+      kind: 'exact',
+      path: '/plugins/dsh-agent-teams/model-policy',
+      handler: async (req, res) => {
+        const url = new URL(req.url ?? '/', 'http://x')
+        const sessionId = url.searchParams.get('session')?.trim() || undefined
+        if (sessionId === undefined) {
+          res.writeHead(400, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+          res.end(JSON.stringify({ error: 'session is required' }))
+          return
+        }
+        const captain = ctx.agents.get(sessionId as import('@deepseek-ai/dsh-session').SessionId)
+        if (captain === undefined) {
+          res.writeHead(409, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+          res.end(JSON.stringify({ error: 'captain session is not attached' }))
+          return
+        }
+        try {
+          const allowedModels = memberModelSelectionPolicy(ctx, captain.session)
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+          res.end(JSON.stringify({ enabled: allowedModels !== undefined, allowedModels: allowedModels ?? null }))
+        } catch (error: unknown) {
+          ctx.logger.warn(`agent-teams: model-policy read failed: ${String(error)}`)
+          res.writeHead(500, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+          res.end(JSON.stringify({ error: 'failed to read model policy' }))
+        }
+      },
+    }), 'agent-teams: model policy route')
+
+    // 模型菜单「启用AgentTeam」开关。官方任务工具与官方团队 UI 行已在 bundle
+    // 层停用；原生服务只负责保存每个 Session 的持久开关，这里让开关直接控制
+    // Fish AgentTeams（关闭时工具与提示词都不参与本会话）。
+    ctx.effect(() => webServer.register({
+      kind: 'exact',
+      path: '/plugins/dsh-agent-teams/mode',
+      handler: async (req, res) => {
+        const url = new URL(req.url ?? '/', 'http://x')
+        const service = nativeTeamMode(ctx)
+        const respond = (status: number, body: unknown): void => {
+          res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+          res.end(JSON.stringify(body))
+        }
+        if (service === undefined) {
+          respond(503, { error: 'native team-mode service is not mounted' })
+          return
+        }
+        const lookup = (sessionId: string): Agent | undefined =>
+          ctx.agents.get(sessionId as import('@deepseek-ai/dsh-session').SessionId)
+        if (req.method === 'GET') {
+          const sessionId = url.searchParams.get('session')?.trim() ?? ''
+          if (sessionId === '') { respond(400, { error: 'session is required' }); return }
+          const agent = lookup(sessionId)
+          if (agent === undefined) { respond(409, { error: 'session is not attached' }); return }
+          respond(200, { enabled: service.isEnabled(agent) })
+          return
+        }
+        if (req.method !== 'POST') {
+          res.writeHead(405, { allow: 'GET, POST', 'cache-control': 'no-store' })
+          res.end()
+          return
+        }
+        let payload: Record<string, unknown>
+        try {
+          payload = await readJsonRequest(req)
+        } catch (error: unknown) {
+          respond(error instanceof RequestBodyError ? error.status : 400, { error: error instanceof Error ? error.message : 'invalid request body' })
+          return
+        }
+        const sessionId = typeof payload['sessionId'] === 'string' ? payload['sessionId'].trim() : ''
+        const enabled = payload['enabled']
+        if (sessionId === '' || typeof enabled !== 'boolean') {
+          respond(400, { error: 'sessionId and enabled are required' })
+          return
+        }
+        const agent = lookup(sessionId)
+        if (agent === undefined) { respond(409, { error: 'session is not attached' }); return }
+        try {
+          await service.setEnabled(agent, enabled)
+          respond(200, { ok: true, enabled })
+        } catch (error: unknown) {
+          ctx.logger.warn(`agent-teams: mode switch failed: ${String(error)}`)
+          respond(409, { error: error instanceof Error ? error.message : 'failed to switch AgentTeam mode' })
+        }
+      },
+    }), 'agent-teams: mode route')
 
     ctx.effect(() => webServer.register({
       kind: 'exact',
@@ -554,6 +689,332 @@ export function apply(ctx: Context, config: Config): void {
   // (`member-<vendor>-<role>`, `team-lead-<vendor>`) lets one role look
   // different per model vendor. Only slugs this module knows reach the
   // filesystem, so no other name can be read.
+    const writeJsonError = (
+      res: import('node:http').ServerResponse,
+      status: number,
+      message: string,
+      extra?: Record<string, unknown>,
+    ): void => {
+      res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+      res.end(JSON.stringify({ error: message, ...extra }))
+    }
+
+    const writeControlError = (res: import('node:http').ServerResponse, error: unknown, fallbackMessage: string): void => {
+      if (error instanceof RuntimeControlError) {
+        writeJsonError(res, error.status, error.message, error.revision === undefined ? undefined : { revision: error.revision })
+        return
+      }
+      writeJsonError(res, 500, error instanceof Error ? error.message : fallbackMessage)
+    }
+
+    const resolveTeamTarget = async (
+      sessionId: string,
+      teamId: string,
+    ): Promise<{ workspace: string; stateRoot: string; captain?: import('@deepseek-ai/dsh-agent').Agent } | undefined> => {
+      const liveCaptain = ctx.agents.get(sessionId as import('@deepseek-ai/dsh-session').SessionId)
+      if (liveCaptain !== undefined) {
+        const workspace = liveCaptain.session.header.cwd ?? process.cwd()
+        const stateRoot = join(workspace, resolved.stateDir)
+        const team = await findTeamByCaptain(stateRoot, liveCaptain.id, await leadIdentityOfAsync(ctx, liveCaptain.session))
+        if (team !== undefined && team.id === teamId) {
+          return { workspace, stateRoot, captain: liveCaptain }
+        }
+      }
+      // Cross-workspace / post-restart fallback for TeamConsole actions when the
+      // captain session is currently cold. Match the exact teamId + captainSessionId.
+      for (const ws of workspaceRegistry.list()) {
+        const stateRoot = join(ws.path, resolved.stateDir)
+        try {
+          const team = await readTeam(stateRoot, teamId)
+          if (team !== undefined && team.captainSessionId === sessionId) {
+            return { workspace: ws.path, stateRoot, captain: liveCaptain }
+          }
+        } catch {
+          continue
+        }
+      }
+      return undefined
+    }
+
+    const readPostControlTarget = async (
+      req: import('node:http').IncomingMessage,
+      res: import('node:http').ServerResponse,
+    ): Promise<{ payload: Record<string, unknown>; sessionId: string; teamId: string; target: { workspace: string; stateRoot: string; captain?: import('@deepseek-ai/dsh-agent').Agent } } | undefined> => {
+      if (req.method !== 'POST') {
+        res.writeHead(405, { allow: 'POST', 'cache-control': 'no-store' })
+        res.end()
+        return undefined
+      }
+      let payload: Record<string, unknown>
+      try {
+        payload = await readJsonRequest(req)
+      } catch (error: unknown) {
+        writeJsonError(res, error instanceof RequestBodyError ? error.status : 400, error instanceof Error ? error.message : 'invalid request body')
+        return undefined
+      }
+      const sessionId = typeof payload['sessionId'] === 'string' ? payload['sessionId'].trim() : ''
+      const teamId = typeof payload['teamId'] === 'string' ? payload['teamId'].trim() : ''
+      if (sessionId === '' || teamId === '') {
+        writeJsonError(res, 400, 'sessionId and teamId are required')
+        return undefined
+      }
+      const target = await resolveTeamTarget(sessionId, teamId)
+      if (target === undefined) {
+        writeJsonError(res, 404, 'team not found for this captain')
+        return undefined
+      }
+      return { payload, sessionId, teamId, target }
+    }
+
+    ctx.effect(() => webServer.register({
+      kind: 'exact',
+      path: '/plugins/dsh-agent-teams/models',
+      handler: async (req, res) => {
+        if (req.method !== 'GET') {
+          res.writeHead(405, { allow: 'GET', 'cache-control': 'no-store' })
+          res.end()
+          return
+        }
+        try {
+          const catalog = await listHostModelCatalog(ctx)
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+          res.end(JSON.stringify(catalog))
+        } catch (error: unknown) {
+          ctx.logger.warn(`agent-teams: model catalog route failed: ${String(error)}`)
+          writeJsonError(res, 500, 'failed to load model catalog')
+        }
+      },
+    }), 'agent-teams: models route')
+
+    ctx.effect(() => webServer.register({
+      kind: 'exact',
+      path: '/plugins/dsh-agent-teams/pause',
+      handler: async (req, res) => {
+        const parsed = await readPostControlTarget(req, res)
+        if (parsed === undefined) return
+        const expectedRevision = typeof parsed.payload['expectedRevision'] === 'number' && Number.isSafeInteger(parsed.payload['expectedRevision'])
+          ? parsed.payload['expectedRevision']
+          : undefined
+        try {
+          const result = await agentTeamsRuntime.pauseTeam({
+            workspace: parsed.target.workspace,
+            teamId: parsed.teamId,
+            captain: parsed.target.captain,
+            expectedRevision,
+          })
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+          res.end(JSON.stringify(result))
+        } catch (error: unknown) {
+          ctx.logger.warn(`agent-teams: pause failed for ${parsed.teamId}: ${String(error)}`)
+          writeControlError(res, error, 'failed to pause team')
+        }
+      },
+    }), 'agent-teams: pause route')
+
+    ctx.effect(() => webServer.register({
+      kind: 'exact',
+      path: '/plugins/dsh-agent-teams/resume',
+      handler: async (req, res) => {
+        const parsed = await readPostControlTarget(req, res)
+        if (parsed === undefined) return
+        const expectedRevision = typeof parsed.payload['expectedRevision'] === 'number' && Number.isSafeInteger(parsed.payload['expectedRevision'])
+          ? parsed.payload['expectedRevision']
+          : undefined
+        const requestId = typeof parsed.payload['requestId'] === 'string' && parsed.payload['requestId'].trim() !== ''
+          ? parsed.payload['requestId'].trim()
+          : undefined
+        const reason = typeof parsed.payload['reason'] === 'string' && parsed.payload['reason'].trim() !== ''
+          ? parsed.payload['reason'].trim()
+          : undefined
+        try {
+          const result = await agentTeamsRuntime.resumeTeam({
+            workspace: parsed.target.workspace,
+            teamId: parsed.teamId,
+            captain: parsed.target.captain,
+            expectedRevision,
+            requestId,
+            reason,
+          })
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+          res.end(JSON.stringify(result))
+        } catch (error: unknown) {
+          ctx.logger.warn(`agent-teams: resume failed for ${parsed.teamId}: ${String(error)}`)
+          writeControlError(res, error, 'failed to resume team')
+        }
+      },
+    }), 'agent-teams: resume route')
+
+    ctx.effect(() => webServer.register({
+      kind: 'exact',
+      path: '/plugins/dsh-agent-teams/member-model',
+      handler: async (req, res) => {
+        const parsed = await readPostControlTarget(req, res)
+        if (parsed === undefined) return
+        const expectedRevision = typeof parsed.payload['expectedRevision'] === 'number' && Number.isSafeInteger(parsed.payload['expectedRevision'])
+          ? parsed.payload['expectedRevision']
+          : undefined
+        const parseRoute = (raw: unknown): ModelSwitchRequest | undefined => {
+          if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined
+          const rec = raw as Record<string, unknown>
+          if (typeof rec['provider'] !== 'string' || typeof rec['model'] !== 'string') return undefined
+          const effort = typeof rec['reasoningEffort'] === 'string' || rec['reasoningEffort'] === null
+            ? rec['reasoningEffort'] as string | null
+            : undefined
+          return { provider: rec['provider'], model: rec['model'], ...effort === undefined ? {} : { reasoningEffort: effort } }
+        }
+        const captainModel = parseRoute(parsed.payload['captainModel'])
+        const members: MemberModelChangeInput[] = []
+        if (Array.isArray(parsed.payload['members'])) {
+          for (const item of parsed.payload['members']) {
+            if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+              writeJsonError(res, 400, 'each entry in members must be an object')
+              return
+            }
+            const rec = item as Record<string, unknown>
+            const route = parseRoute(rec)
+            if (typeof rec['memberName'] !== 'string' || route === undefined) {
+              writeJsonError(res, 400, 'each member entry requires memberName, provider, and model')
+              return
+            }
+            members.push({ memberName: rec['memberName'], ...route })
+          }
+        } else if (typeof parsed.payload['memberName'] === 'string') {
+          const single = parseRoute(parsed.payload)
+          if (single === undefined) {
+            writeJsonError(res, 400, 'provider and model are required')
+            return
+          }
+          members.push({ memberName: parsed.payload['memberName'], ...single })
+        }
+        try {
+          const result = await agentTeamsRuntime.switchModels({
+            workspace: parsed.target.workspace,
+            teamId: parsed.teamId,
+            captain: parsed.target.captain,
+            expectedRevision,
+            captainModel,
+            members,
+          })
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+          res.end(JSON.stringify(result))
+        } catch (error: unknown) {
+          ctx.logger.warn(`agent-teams: model switch failed for ${parsed.teamId}: ${String(error)}`)
+          writeControlError(res, error, 'failed to switch team models')
+        }
+      },
+    }), 'agent-teams: member-model route')
+
+    ctx.effect(() => webServer.register({
+      kind: 'exact',
+      path: '/plugins/dsh-agent-teams/message',
+      handler: async (req, res) => {
+        const parsed = await readPostControlTarget(req, res)
+        if (parsed === undefined) return
+        const to = typeof parsed.payload['to'] === 'string' ? parsed.payload['to'].trim() : ''
+        const content = typeof parsed.payload['content'] === 'string' ? parsed.payload['content'].trim() : ''
+        if (to === '' || content === '') {
+          writeJsonError(res, 400, 'to and content are required')
+          return
+        }
+        try {
+          const result = await agentTeamsRuntime.sendDirectMessage({
+            workspace: parsed.target.workspace,
+            teamId: parsed.teamId,
+            captain: parsed.target.captain,
+            to,
+            content,
+          })
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+          res.end(JSON.stringify(result))
+        } catch (error: unknown) {
+          ctx.logger.warn(`agent-teams: direct message failed for ${parsed.teamId}: ${String(error)}`)
+          writeControlError(res, error, 'failed to send direct message')
+        }
+      },
+    }), 'agent-teams: message route')
+
+    ctx.effect(() => webServer.register({
+      kind: 'exact',
+      path: '/plugins/dsh-agent-teams/reassign',
+      handler: async (req, res) => {
+        const parsed = await readPostControlTarget(req, res)
+        if (parsed === undefined) return
+        const taskId = typeof parsed.payload['taskId'] === 'string' ? parsed.payload['taskId'].trim() : ''
+        const assignee = typeof parsed.payload['assignee'] === 'string' ? parsed.payload['assignee'].trim() : ''
+        const reason = typeof parsed.payload['reason'] === 'string' ? parsed.payload['reason'].trim() : undefined
+        if (taskId === '' || assignee === '') {
+          writeJsonError(res, 400, 'taskId and assignee are required')
+          return
+        }
+        try {
+          const result = await agentTeamsRuntime.reassignTask({
+            workspace: parsed.target.workspace,
+            teamId: parsed.teamId,
+            captain: parsed.target.captain,
+            taskId,
+            assignee,
+            reason,
+          })
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+          res.end(JSON.stringify(result))
+        } catch (error: unknown) {
+          ctx.logger.warn(`agent-teams: task reassign failed for ${parsed.teamId}/${taskId}: ${String(error)}`)
+          writeControlError(res, error, 'failed to reassign task')
+        }
+      },
+    }), 'agent-teams: reassign route')
+
+    ctx.effect(() => webServer.register({
+      kind: 'exact',
+      path: '/plugins/dsh-agent-teams/archive',
+      handler: async (req, res) => {
+        const parsed = await readPostControlTarget(req, res)
+        if (parsed === undefined) return
+        try {
+          const result = await agentTeamsRuntime.archiveTeam({
+            workspace: parsed.target.workspace,
+            teamId: parsed.teamId,
+            captain: parsed.target.captain,
+          })
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+          res.end(JSON.stringify(result))
+        } catch (error: unknown) {
+          ctx.logger.warn(`agent-teams: archive failed for ${parsed.teamId}: ${String(error)}`)
+          writeControlError(res, error, 'failed to archive team')
+        }
+      },
+    }), 'agent-teams: archive route')
+
+    ctx.effect(() => webServer.register({
+      kind: 'exact',
+      path: '/plugins/dsh-agent-teams/compact',
+      handler: async (req, res) => {
+        const parsed = await readPostControlTarget(req, res)
+        if (parsed === undefined) return
+        const memberName = typeof parsed.payload['memberName'] === 'string' ? parsed.payload['memberName'].trim() : ''
+        if (memberName === '') {
+          writeJsonError(res, 400, 'memberName is required')
+          return
+        }
+        try {
+          const result = await agentTeamsRuntime.compactMember({
+            workspace: parsed.target.workspace,
+            teamId: parsed.teamId,
+            memberName,
+          })
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+          res.end(JSON.stringify(result))
+        } catch (error: unknown) {
+          ctx.logger.warn(`agent-teams: compact failed for ${parsed.teamId}/${memberName}: ${String(error)}`)
+          writeControlError(res, error, 'failed to compact member session')
+        }
+      },
+    }), 'agent-teams: compact route')
+
+  // Mascot artwork: serve the role/action images to the activity panel. An
+  // explicit allowlist guards the route (no path traversal); the bundled whale
+  // images ship with the bundle (files: assets/), and an optional `artworkDir`
+  // replaces them slug by slug using the vendor namespace.
   const artDir = fileURLToPath(new URL('../assets/agent-teams/', import.meta.url))
     ctx.effect(() => webServer.register({
       kind: 'prefix',

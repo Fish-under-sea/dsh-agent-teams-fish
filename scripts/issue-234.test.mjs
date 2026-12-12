@@ -36,6 +36,9 @@ import { readTeam, sanitizeKey, writeTeam } from '../lib/state.js'
 
 const requireTools = createRequire(import.meta.resolve('@deepseek-ai/dsh-tools'))
 const { createScope } = await import(pathToFileURL(requireTools.resolve('@deepseek-ai/dsh-scope')).href)
+const requireDsh = createRequire(import.meta.resolve('@deepseek-ai/dsh/package.json'))
+const requireBase = createRequire(requireDsh.resolve('@deepseek-ai/dsh-base/package.json'))
+const nativeExecutor = await import(pathToFileURL(requireBase.resolve('@deepseek-ai/dsh-tool-executor-native')).href)
 
 const PROFILE = 'issue-234-team'
 const PROFILES = {
@@ -65,8 +68,10 @@ async function mount() {
   const host = new Context()
   const prompt = host.plugin(SystemPrompt, { includeHarnessIdentity: false })
   await prompt.await()
-  const runtime = host.plugin(ToolRuntime, { mode: 'native' })
+  const runtime = host.plugin(ToolRuntime)
   await runtime.await()
+  const executor = host.plugin(nativeExecutor)
+  await executor.await()
   const definitions = []
   const agents = []
   const noop = () => {}
@@ -113,21 +118,17 @@ async function mount() {
     agents.push(agent)
     return agent
   }
-  const execute = (agent, args) => host.tools.execute({
-    name: 'agent_teams_create',
-    arguments: args,
-    callId: `issue-234-${++seq}`,
-    agent,
-    signal: new AbortController().signal,
-  })
+  const dispatchTool = async (agent, name, args) => {
+    const batch = await host.tools.execute({
+      calls: [{ id: `issue-234-${++seq}`, name, arguments: args }],
+      agent,
+      signal: new AbortController().signal,
+    })
+    return batch.results[0].result
+  }
+  const execute = (agent, args) => dispatchTool(agent, 'agent_teams_create', args)
   /** Dispatch any registered tool through the same real runtime path. */
-  const executeTool = (agent, name, args) => host.tools.execute({
-    name,
-    arguments: args,
-    callId: `issue-234-${name}-${++seq}`,
-    agent,
-    signal: new AbortController().signal,
-  })
+  const executeTool = (agent, name, args) => dispatchTool(agent, name, args)
   const stateRoot = join(workspace, '.agent-teams')
   const loadTeam = teamId => readTeam(stateRoot, teamId)
   const saveTeam = team => writeTeam(stateRoot, team)
@@ -143,6 +144,7 @@ async function mount() {
   }
   return {
     createCaptain,
+    definitions,
     execute,
     executeTool,
     loadTeam,
@@ -302,6 +304,21 @@ async function mountRunningTeam(extraTasks = []) {
   await fixture.saveTeam(team)
   return { fixture, captain, fixer, scout, teamId: team.id }
 }
+
+await test('claim_task no longer advertises the deprecated assignee parameter (follow-up to #242)', async () => {
+  // The model only fills arguments it can see. Publishing a parameter that a
+  // member can only ignore or be rejected for is the defect; the raw-argument
+  // compatibility net is pinned by the materialized-assignee cases below.
+  const fixture = await mount()
+  try {
+    const claim = fixture.definitions.find(definition => definition.name === 'agent_teams_claim_task')
+    assert.ok(claim, 'claim_task must be registered')
+    assert.deepEqual(Object.keys(claim.parameters.properties), ['task_id'])
+    assert.equal(claim.parameters.additionalProperties, undefined)
+  } finally {
+    await fixture.dispose()
+  }
+})
 
 await test('a member claim ignores a blank or self-named materialized assignee (issue #234 follow-up)', async () => {
   const { fixture, fixer, teamId } = await mountRunningTeam()

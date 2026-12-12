@@ -14,7 +14,7 @@ import { join } from 'node:path'
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import { haltTeamWork, registerAgentTeamsTools } from '../lib/tools.js'
 import { buildActivationDirective, invokedAgentTeamsGoal, invokedAgentTeamsInvocation, installAgentTeamsGestureBoundary, profileCommandName, registerAgentTeamsCommand } from '../lib/command.js'
-import { readArchivedTeam, readMailbox, readTeam, readUnreadMailbox } from '../lib/state.js'
+import { isTeamTask, readArchivedTeam, readMailbox, readTeam, readUnreadMailbox, writeTeam } from '../lib/state.js'
 import { assembleTeamSnapshot, collectArchivedTeamsActivity } from '../lib/snapshot.js'
 
 const activationHarness = process.argv.includes('--activation-harness')
@@ -104,6 +104,8 @@ function childContext(child) {
   childListeners.set(child.id, registry)
   return {
     agent: child,
+    tools: { restrict: () => () => {} },
+    systemPrompt: { getSectionOrder: () => 1, section: () => () => {} },
     effect(setup) { return setup() },
     on(name, listener) {
       const current = registry.get(name) ?? []
@@ -284,10 +286,11 @@ if (activationHarness) {
   }
   const start = ctx.subagents.startContinuable
   delete ctx.subagents.startContinuable
-  ctx.subagents.startActivation = function (spec) {
+  ctx.subagents.startActivation = async function (spec) {
     if (this !== ctx.subagents) throw new Error('native creation receiver was lost')
     if (spec.delivery !== 'parent') throw new Error('team members require parent-owned delivery')
-    return start.call(this, spec)
+    const started = await start.call(this, spec)
+    return { ...started, result: Promise.resolve({}) }
   }
 }
 
@@ -855,15 +858,147 @@ try {
   const report1 = await call('agent_teams_send_message', { to: 'captain', content: 'Verified parser completion', source_task_id: impl.task_id, source_attempt_id: implClaim.attempt_id }, builder)
   const report2 = await call('agent_teams_send_message', { to: 'captain', content: 'Verified parser completion', source_task_id: impl.task_id, source_attempt_id: implClaim.attempt_id }, builder)
   check('issue159 identical report retries reuse one durable message', report1.message_id === report2.message_id && (await readMailbox(stateRoot, 'quality-loop', 'captain')).filter(m => m.content === 'Verified parser completion').length === 1)
+  let selfReviewCreateRejected = false
+  try {
+    await call('agent_teams_create_task', {
+      subject: 'self review parser',
+      assignee: 'builder',
+      kind: 'review',
+      objective: 'Review the parser',
+      acceptance: ['no blocker or high findings'],
+      reviewedTaskId: impl.task_id,
+    })
+  } catch (error) {
+    selfReviewCreateRejected = /independent|owner/i.test(String(error))
+  }
+  check('implementation owner cannot create a review assigned to itself', selfReviewCreateRejected)
+
+  publishStatus(builder, 'idle')
   const review = await call('agent_teams_create_task', {
     subject: 'review parser',
-    assignee: 'critic',
     kind: 'review',
     objective: 'Review the parser',
     acceptance: ['no blocker or high findings'],
     reviewedTaskId: impl.task_id,
   })
+  let reviewState = (await readTeam(stateRoot, 'quality-loop')).tasks.find(t => t.id === review.task_id)
+  check('unassigned review skips the implementation owner and dispatches an independent reviewer',
+    reviewState?.assignee === 'critic' && reviewState.status === 'claimed')
   criticMember = liveAgents.get((await readTeam(stateRoot, 'quality-loop')).members.find(m => m.name === 'critic').id)
+
+  const pooledReview = await call('agent_teams_create_task', {
+    subject: 'second pooled review',
+    kind: 'review',
+    objective: 'Second independent review',
+    acceptance: ['independent reviewer required'],
+    reviewedTaskId: impl.task_id,
+  })
+  const pooledBeforeClaim = (await readTeam(stateRoot, 'quality-loop')).tasks.find(t => t.id === pooledReview.task_id)
+  check('pooled review stays pending while the only independent reviewer is busy',
+    pooledBeforeClaim?.status === 'pending' && pooledBeforeClaim.assignee === undefined)
+  let selfClaimRejected = false
+  try {
+    await call('agent_teams_claim_task', { task_id: pooledReview.task_id }, builder)
+  } catch (error) {
+    selfClaimRejected = /independent|owner/i.test(String(error))
+  }
+  check('implementation owner cannot manually claim an unassigned review of its own work', selfClaimRejected)
+  await call('agent_teams_update_task', { task_id: pooledReview.task_id, status: 'cancelled' })
+
+  const reviewBeforeReassign = JSON.stringify((await readTeam(stateRoot, 'quality-loop')).tasks.find(t => t.id === review.task_id))
+  let selfReassignRejected = false
+  try {
+    await call('agent_teams_reassign_task', {
+      task_id: review.task_id,
+      assignee: 'builder',
+      reason: 'must remain independently reviewed',
+    })
+  } catch (error) {
+    selfReassignRejected = /independent|owner/i.test(String(error))
+  }
+  reviewState = (await readTeam(stateRoot, 'quality-loop')).tasks.find(t => t.id === review.task_id)
+  check('review cannot be reassigned to the implementation owner',
+    selfReassignRejected && JSON.stringify(reviewState) === reviewBeforeReassign)
+
+  // Legacy active self-review cannot be completed or passed, while a pre-existing
+  // historical terminal self-review still allows appending supplemental evidence.
+  const qualityBeforeLegacy = await readTeam(stateRoot, 'quality-loop')
+  const legacyActiveSelfReviewId = 'legacy-active-self-review'
+  const legacyTerminalSelfReviewId = 'legacy-terminal-self-review'
+  qualityBeforeLegacy.tasks.push(
+    {
+      id: legacyActiveSelfReviewId,
+      subject: 'legacy active self review',
+      status: 'in_progress',
+      assignee: 'builder',
+      dependencies: [impl.task_id],
+      attempt: 1,
+      attemptId: 'legacy-active-attempt',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      kind: 'review',
+      objective: 'Legacy self review',
+      acceptance: ['no blockers'],
+      reviewedTaskId: impl.task_id,
+    },
+    {
+      id: legacyTerminalSelfReviewId,
+      subject: 'legacy terminal self review',
+      status: 'completed',
+      verdict: 'pass',
+      assignee: 'builder',
+      dependencies: [impl.task_id],
+      attempt: 1,
+      attemptId: 'legacy-terminal-attempt',
+      output: 'historical review passed',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      kind: 'review',
+      objective: 'Historical self review',
+      acceptance: ['no blockers'],
+      reviewedTaskId: impl.task_id,
+    },
+  )
+  await writeTeam(stateRoot, qualityBeforeLegacy)
+  let legacySelfPassRejected = false
+  try {
+    await call('agent_teams_update_task', {
+      task_id: legacyActiveSelfReviewId,
+      status: 'completed',
+      verdict: 'pass',
+      attempt_id: 'legacy-active-attempt',
+    }, builder)
+  } catch (error) {
+    legacySelfPassRejected = /independent|owner/i.test(String(error))
+  }
+  check('legacy active self-review cannot complete with pass', legacySelfPassRejected)
+  let legacySelfVerdictOnlyRejected = false
+  try {
+    await call('agent_teams_update_task', {
+      task_id: legacyActiveSelfReviewId,
+      verdict: 'pass',
+      attempt_id: 'legacy-active-attempt',
+    }, builder)
+  } catch (error) {
+    legacySelfVerdictOnlyRejected = /independent|owner/i.test(String(error))
+  }
+  check('legacy active self-review cannot set verdict=pass', legacySelfVerdictOnlyRejected)
+  const legacySupplementMember = await call('agent_teams_update_task', {
+    task_id: legacyTerminalSelfReviewId,
+    status: 'completed',
+    attempt_id: 'legacy-terminal-attempt',
+    commandsRun: [{ command: 'historical audit log', status: 'passed', exitCode: 0 }],
+  }, builder)
+  const legacySupplementCaptain = await call('agent_teams_update_task', {
+    task_id: legacyTerminalSelfReviewId,
+    evidence_note: 'Historical audit note preserved',
+  })
+  check('pre-existing historical terminal self-review still accepts supplemental evidence',
+    legacySupplementMember.evidence_count === 1 && legacySupplementCaptain.evidence_count === 2)
+  const qualityAfterLegacy = await readTeam(stateRoot, 'quality-loop')
+  qualityAfterLegacy.tasks = qualityAfterLegacy.tasks.filter(t => t.id !== legacyActiveSelfReviewId && t.id !== legacyTerminalSelfReviewId)
+  await writeTeam(stateRoot, qualityAfterLegacy)
+
   let foreignEvidence = false
   try { await call('agent_teams_update_task', supplement, criticMember) } catch { foreignEvidence = true }
   check('issue159 teammates cannot supplement another owners terminal work', foreignEvidence)
@@ -895,7 +1030,8 @@ try {
   check('issue159 automatic repair creation notifies the captain', (await readMailbox(stateRoot, 'quality-loop', 'captain')).some(m => m.content.includes('Automatic quality follow-up') && m.content.includes('repair')))
   const afterReview = await readTeam(stateRoot, 'quality-loop')
   const repair = afterReview?.tasks.find(item => item.kind === 'repair')
-  const nextReview = afterReview?.tasks.find(item => item.kind === 'review' && item.id !== review.task_id)
+  const nextReview = afterReview?.tasks.find(item => item.kind === 'review'
+    && item.id !== review.task_id && item.id !== pooledReview.task_id)
   check('needs_revision opens repair and next review',
     repair !== undefined && nextReview !== undefined
       && repair.dependencies.includes(impl.task_id)
@@ -1099,10 +1235,24 @@ try {
   }
   check('captain cannot bypass the safe takeover protocol', unsafeCaptainTakeoverRejected)
 
+  const progress = 'Parser edit is in src/parser.ts; next run the empty-input case.'
+  await call('agent_teams_update_task', {
+    task_id: t1.task_id, status: 'in_progress', attempt_id: alphaClaim.attempt_id, output: progress,
+  }, alpha)
+  check('outgoing worker records a progress note on its open attempt', (await task(t1.task_id)).output === progress)
   const takeover = await call('agent_teams_reassign_task', {
     task_id: t1.task_id, assignee: 'gamma', reason: 'alpha is stuck',
   })
   const reassigned = await task(t1.task_id)
+  const takeoverDelivery = deliveries.findLast(delivery => delivery.childId === gamma.id)
+  const takeoverText = (takeoverDelivery?.content ?? []).map(block => block.text ?? '').join('\n')
+  check('replacement worker receives the prior progress note in its assignment', takeoverText.includes(progress))
+  check('previous progress cannot count as the replacement attempt result', reassigned.output === undefined)
+  const legacyTask = { ...reassigned }
+  delete legacyTask.handoffProgress
+  check('older task records remain readable without a handoff note', isTeamTask(legacyTask))
+  check('malformed handoff notes are rejected',
+    [null, {}, { from: 'alpha', to: 'gamma', attempt: 1, text: 7 }].every(handoffProgress => !isTeamTask({ ...reassigned, handoffProgress })))
   check('reassignment quiesces recovered owner and creates a new attempt',
     takeover.assignee === 'gamma' && reassigned?.status === 'claimed'
       && reassigned.attemptId !== disposedParkedAlpha?.attemptId
@@ -1120,9 +1270,23 @@ try {
   const gammaClaim = await call('agent_teams_claim_task', { task_id: t1.task_id }, gamma)
   await call('agent_teams_update_task', {
     task_id: t1.task_id, status: 'in_progress', attempt_id: gammaClaim.attempt_id,
+    output: 'Empty-input case now passes; next check malformed input.',
+  }, gamma)
+  liveAgents.delete(gamma.id)
+  const beforeGammaRecovery = deliveries.length
+  await call('agent_teams_status', {})
+  const recoveredGammaClaim = await call('agent_teams_claim_task', { task_id: t1.task_id }, gamma)
+  const recoveredGammaDelivery = deliveries.slice(beforeGammaRecovery).find(delivery => delivery.childId === gamma.id)
+  const recoveredGammaText = (recoveredGammaDelivery?.content ?? []).map(block => block.text ?? '').join('\n')
+  check('recovering the successor after its own update does not replay superseded handoff progress',
+    recoveredGammaClaim.attempt_id !== gammaClaim.attempt_id
+      && recoveredGammaText.includes(t1.task_id) && !recoveredGammaText.includes(progress))
+  liveAgents.set(gamma.id, gamma)
+  await call('agent_teams_update_task', {
+    task_id: t1.task_id, status: 'in_progress', attempt_id: recoveredGammaClaim.attempt_id,
   }, gamma)
   await call('agent_teams_update_task', {
-    task_id: t1.task_id, status: 'completed', output: 'gamma result', attempt_id: gammaClaim.attempt_id,
+    task_id: t1.task_id, status: 'completed', output: 'gamma result', attempt_id: recoveredGammaClaim.attempt_id,
   }, gamma)
   const recoveredBetaClaim = await call('agent_teams_claim_task', { task_id: t2.task_id }, beta)
   await call('agent_teams_update_task', {
@@ -1185,12 +1349,58 @@ try {
   await call('agent_teams_update_task', { task_id: t5.task_id, status: 'in_progress' })
   await call('agent_teams_update_task', { task_id: t5.task_id, status: 'completed', output: 'closed' })
 
-  await call('agent_teams_remove_member', { name: 'alpha' })
+  const beforeRemoval = await state()
+  const terminalFailed = {
+    id: 'terminal-failed',
+    subject: 'failed history must stay terminal',
+    status: 'failed',
+    assignee: 'alpha',
+    dependencies: [],
+    attempt: 3,
+    attemptId: 'terminal-failed-attempt',
+    output: 'failure evidence',
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    kind: 'work',
+  }
+  const terminalCancelled = {
+    id: 'terminal-cancelled',
+    subject: 'cancelled history must stay terminal',
+    status: 'cancelled',
+    assignee: 'alpha',
+    dependencies: [],
+    attempt: 4,
+    attemptId: 'terminal-cancelled-attempt',
+    output: 'user stopped this task',
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    kind: 'work',
+  }
+  beforeRemoval.tasks.push(terminalFailed, terminalCancelled)
+  await writeTeam(stateRoot, beforeRemoval)
+
+  const removal = await call('agent_teams_remove_member', { name: 'alpha' })
   const afterRemoval = await state()
   const recovered = afterRemoval?.tasks.find(candidate => candidate.id === t4.task_id)
   check('removing a member revokes and redispatches its unfinished task',
     afterRemoval?.members.find(member => member.name === 'alpha')?.status === 'removed'
-      && recovered?.assignee !== 'alpha')
+      && recovered?.assignee !== 'alpha'
+      && removal.requeued_tasks.includes(t4.task_id))
+  const failedHistory = afterRemoval?.tasks.find(candidate => candidate.id === terminalFailed.id)
+  const cancelledHistory = afterRemoval?.tasks.find(candidate => candidate.id === terminalCancelled.id)
+  check('removing a member preserves failed terminal task history',
+    failedHistory?.status === 'failed'
+      && failedHistory.assignee === 'alpha'
+      && failedHistory.attemptId === 'terminal-failed-attempt'
+      && failedHistory.output === 'failure evidence')
+  check('removing a member preserves cancelled terminal task history',
+    cancelledHistory?.status === 'cancelled'
+      && cancelledHistory.assignee === 'alpha'
+      && cancelledHistory.attemptId === 'terminal-cancelled-attempt'
+      && cancelledHistory.output === 'user stopped this task')
+  check('removing a member excludes terminal history from requeued tasks',
+    !removal.requeued_tasks.includes(terminalFailed.id)
+      && !removal.requeued_tasks.includes(terminalCancelled.id))
   check('removing a member preserves its catalog entry for transcript history',
     (await ctx.subagents.listChildren(captain.id)).some(child => child.id === alpha.id))
   let removedFollowupRejected = false
@@ -1548,20 +1758,110 @@ try {
   const batchTask = workingBatch.tasks[0]
   const details = await call('agent_teams_claim_task', { task_id: batchTask.id }, batchWorker)
   check('claim exposes the complete task contract without reading team files', details.task_details.includes('FULL_CONTRACT_BODY'))
+  const handoffMarker = 'First worker checked the parser.'
+  // The 2,048-unit cap reserves the last unit for the ellipsis. Put a
+  // two-unit character across the cut to exercise truncation during a retry.
+  const progressPrefix = handoffMarker.padEnd(2046, 'x')
+  await call('agent_teams_update_task', {
+    task_id: batchTask.id, status: 'in_progress', attempt_id: details.attempt_id,
+    output: progressPrefix + '🧪 outside the handoff budget',
+  }, batchWorker)
   failNextDrain.add(batchWorker.id)
   let drainRejected = false
-  try { await call('agent_teams_reassign_task', { task_id: batchTask.id, assignee: 'worker' }) } catch { drainRejected = true }
+  try { await call('agent_teams_reassign_task', { task_id: batchTask.id, assignee: 'verifier' }) } catch { drainRejected = true }
   const failedHandoff = await readTeam(stateRoot, 'batch-plan')
   check('failed teardown keeps reassignment fenced and does not launch a new generation', drainRejected && failedHandoff.tasks[0].reassigning && failedHandoff.members.find(m => m.name === 'worker').stopping)
-  await call('agent_teams_reassign_task', { task_id: batchTask.id, assignee: 'worker' })
+  await call('agent_teams_reassign_task', { task_id: batchTask.id, assignee: 'verifier' })
   const retriedHandoff = await readTeam(stateRoot, 'batch-plan')
   check('the same failed handoff can be retried safely', !retriedHandoff.tasks[0].reassigning && !retriedHandoff.members.find(m => m.name === 'worker').stopping && retriedHandoff.tasks[0].status === 'claimed')
+  const verifierId = retriedHandoff.members.find(m => m.name === 'verifier').id
+  const retriedText = JSON.stringify(deliveries.findLast(d => d.childId === verifierId)?.content)
+  const receivedProgress = retriedHandoff.tasks[0].handoffProgress
+  check('retry delivers the bounded checkpoint to the intended successor',
+    receivedProgress?.to === 'verifier' && receivedProgress.text === progressPrefix + '…'
+    && retriedText.includes(receivedProgress.text) && !retriedText.includes('outside the handoff budget'))
+  await call('agent_teams_add_member', { name: 'relay', role: 'replacement worker' })
+  await call('agent_teams_reassign_task', { task_id: batchTask.id, assignee: 'relay' })
+  const relayTeam = await readTeam(stateRoot, 'batch-plan')
+  const relayId = relayTeam.members.find(m => m.name === 'relay').id
+  const relayText = JSON.stringify(deliveries.findLast(d => d.childId === relayId)?.content)
+  check('a third worker receives only its own assignment when the second saved no progress',
+    relayText.includes('FULL_CONTRACT_BODY') && !relayText.includes(handoffMarker) && relayTeam.tasks[0].handoffProgress === undefined)
   failNextDrain.add(batchWorker.id)
   let archiveRejected = false
   try { await call('agent_teams_delete', {}) } catch { archiveRejected = true }
   check('failed member drain never reports a successful archive', archiveRejected && await readTeam(stateRoot, 'batch-plan') !== undefined && await readArchivedTeam(stateRoot, 'batch-plan') === undefined)
   await call('agent_teams_delete', {})
   check('archive retries drain previously removed roster rows', await readTeam(stateRoot, 'batch-plan') === undefined && !liveAgents.has(batchWorker.id))
+
+  // #215 review-independence enforcement across staged plan edits, running plan edits, and approval
+  await call('agent_teams_create', { name: 'Review Plan Gate', description: 'Verify independent review on edit_plan and approve', approval: 'required' })
+  await call('agent_teams_add_member', { name: 'alice', role: 'implementer' })
+  await call('agent_teams_add_member', { name: 'bob', role: 'reviewer' })
+  const implPlanTask = await call('agent_teams_create_task', {
+    subject: 'Implement parser', kind: 'implementation', assignee: 'alice',
+    objective: 'Implement parser', inScope: ['src/parser.ts'], verify: ['pnpm test'], acceptance: ['passes'],
+  })
+  const reviewPlanTask = await call('agent_teams_create_task', {
+    subject: 'Review parser', kind: 'review', reviewedTaskId: implPlanTask.task_id, assignee: 'bob',
+    dependencies: [implPlanTask.task_id], objective: 'Review parser', acceptance: ['no blockers'],
+  })
+  let stagedSelfReviewRejected = false
+  try {
+    await call('agent_teams_edit_plan', {
+      operations: [{ action: 'update_task', task_id: reviewPlanTask.task_id, subject: 'Review parser', assignee: 'alice', dependencies: [implPlanTask.task_id] }],
+    })
+  } catch (error) {
+    stagedSelfReviewRejected = String(error).includes('independent reviewer')
+  }
+  check('staged edit_plan rejects reassigning review task to its implementer', stagedSelfReviewRejected)
+
+  let stagedImplSwapRejected = false
+  try {
+    await call('agent_teams_edit_plan', {
+      operations: [{ action: 'update_task', task_id: implPlanTask.task_id, subject: 'Implement parser', assignee: 'bob', dependencies: [] }],
+    })
+  } catch (error) {
+    stagedImplSwapRejected = String(error).includes('independent reviewer')
+  }
+  check('staged edit_plan rejects reassigning implementation task to its reviewer', stagedImplSwapRejected)
+
+  // Corrupt staged state directly to verify approveStagedTeam also rejects self-assigned review
+  const corruptedStaged = await readTeam(stateRoot, 'review-plan-gate')
+  corruptedStaged.tasks.find(t => t.id === reviewPlanTask.task_id).assignee = 'alice'
+  await writeTeam(stateRoot, corruptedStaged)
+  let approveSelfReviewRejected = false
+  try {
+    await call('agent_teams_approve', { confirmation: 'Approve invalid self-review' })
+  } catch (error) {
+    approveSelfReviewRejected = String(error).includes('independent reviewer')
+  }
+  check('approveStagedTeam rejects staged self-assigned review tasks', approveSelfReviewRejected)
+  corruptedStaged.tasks.find(t => t.id === reviewPlanTask.task_id).assignee = 'bob'
+  await writeTeam(stateRoot, corruptedStaged)
+
+  await call('agent_teams_approve', { confirmation: 'Approve valid review plan' })
+  // Running team: edit_plan changing pending implementation task assignee to match reviewer must be rejected
+  const runningGate = await readTeam(stateRoot, 'review-plan-gate')
+  const extraImpl = await call('agent_teams_create_task', {
+    subject: 'Implement helper', kind: 'implementation', assignee: 'alice',
+    dependencies: [reviewPlanTask.task_id],
+    objective: 'Implement helper', inScope: ['src/helper.ts'], verify: ['pnpm test'], acceptance: ['passes'],
+  })
+  const extraRev = await call('agent_teams_create_task', {
+    subject: 'Review helper', kind: 'review', reviewedTaskId: extraImpl.task_id, assignee: 'bob',
+    dependencies: [extraImpl.task_id], objective: 'Review helper', acceptance: ['no blockers'],
+  })
+  let runningImplSwapRejected = false
+  try {
+    await call('agent_teams_edit_plan', {
+      operations: [{ action: 'update_task', task_id: extraImpl.task_id, subject: 'Implement helper', assignee: 'bob', dependencies: [reviewPlanTask.task_id] }],
+    })
+  } catch (error) {
+    runningImplSwapRejected = String(error).includes('independent reviewer')
+  }
+  check('running edit_plan rejects changing pending implementation assignee to match its reviewer', runningImplSwapRejected && runningGate.phase === 'running' && extraRev.task_id !== '')
+  await call('agent_teams_delete', {})
 } finally {
   await rm(workspace, { recursive: true, force: true })
 }

@@ -23,57 +23,6 @@ export const linkDirectory = (target, path) => {
 
 export const runtimeScenarios = ['lifecycle', 'fallback', 'failure', 'captain-idle-wakeup', 'progressive-entry', 'web-approval', 'protocol-compatibility', 'stability'];
 
-/**
- * 0.2.1-rc.2 起 @deepseek-ai/dsh-client-connection 自己 inject credentials。凭据提供者由
- * @deepseek-ai/dsh-base 声明（`- id: credentials` → dsh-credentials-local），但
- * @deepseek-ai/dsh-headless 在同版本的 patch 里把它 disabled: true（无头任务用启动期凭据，
- * 不挂交互式存储），于是连接会一直 pending（runtime-lab-connection），需要内存桩。
- * 旧宿主（0.1.2 / 0.1.5 系）的 headless 不禁用它，宿主的提供者会自己注册；此时再 provide
- * 一次会让 cordis 抛 `service "credentials" has been registered` 并让整个插件树加载失败。
- * 因此按 base → headless 的加载顺序求 credentials 条目的最终状态，只在其被禁用时才注入。
- */
-function credentialsEntryState(patchText) {
-    const lines = patchText.split('\n');
-    let state;
-    for (let index = 0; index < lines.length; index++) {
-        const header = /^(\s*)-\s+id:\s*credentials\s*$/.exec(lines[index]);
-        if (!header)
-            continue;
-        const indent = header[1].length;
-        let disabled = false;
-        let provider = false;
-        for (let cursor = index + 1; cursor < lines.length; cursor++) {
-            const line = lines[cursor];
-            const trimmed = line.trim();
-            if (trimmed === '' || trimmed.startsWith('#'))
-                continue;
-            if (line.length - line.trimStart().length <= indent)
-                break;
-            if (/^disabled:\s*true\s*$/.test(trimmed))
-                disabled = true;
-            if (/^name:\s*['"]?@deepseek-ai\/dsh-credentials-local/.test(trimmed))
-                provider = true;
-        }
-        state = { disabled, provider };
-    }
-    return state;
-}
-
-export function webApprovalNeedsCredentialsStub(runtime) {
-    const connection = join(runtime, 'node_modules/@deepseek-ai/dsh-client-connection/lib/index.js');
-    if (!existsSync(connection) || !/inject\s*=\s*\[[^\]]*['"]credentials['"]/.test(readFileSync(connection, 'utf8')))
-        return false;
-    let state;
-    for (const bundle of ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-headless']) {
-        const patch = join(runtime, 'node_modules', ...bundle.split('/'), 'cordis.patch.yml');
-        if (!existsSync(patch))
-            continue;
-        state = credentialsEntryState(readFileSync(patch, 'utf8')) ?? state;
-    }
-    // 没有任何凭据条目时连接只能自己等，桩是唯一出路；有条目就看它是否还启用着提供者。
-    return state ? state.disabled : true;
-}
-
 /** The direct fixture link cannot prove that a user's plugin install is accepted. */
 export async function runPluginInstallation({ version, pluginVersion, artifact, runtime, report, command, environment }) {
     if (!hostVerification(version).pluginManagerInstall) return [];
@@ -138,9 +87,7 @@ for (const scenario of selectedScenarios) {
     }
     if (scenario === 'web-approval') {
         copyFileSync(join(dirname(fileURLToPath(import.meta.url)), 'fixtures/harness-runtime-web-approval.mjs'), join(profile, 'fixture-web-approval.mjs'));
-        const credentialsStub = webApprovalNeedsCredentialsStub(runtime);
-        if (credentialsStub)
-            copyFileSync(join(dirname(fileURLToPath(import.meta.url)), 'fixtures/harness-runtime-credentials.mjs'), join(profile, 'fixture-credentials.mjs'));
+        const hasAuthToken = existsSync(join(runtime, 'node_modules/@deepseek-ai/dsh-host-authentication-token/package.json'));
         writeFileSync(join(profile, 'cordis.patch.yml'), readFileSync(join(profile, 'cordis.patch.yml'), 'utf8') + `- id: runtime-lab-fixture
   disabled: true
 - id: headless-runner
@@ -153,9 +100,11 @@ for (const scenario of selectedScenarios) {
       config:
         host: 127.0.0.1
         port: 0
-${credentialsStub ? '    - id: runtime-lab-credentials\n      name: ./fixture-credentials.mjs\n' : ''}    - id: runtime-lab-connection
+    - id: runtime-lab-connection
       name: '@deepseek-ai/dsh-client-connection'
-    - id: runtime-lab-workspace
+${hasAuthToken ? `    - id: runtime-lab-auth-token
+      name: '@deepseek-ai/dsh-host-authentication-token'
+` : ''}    - id: runtime-lab-workspace
       name: '@deepseek-ai/dsh-workspace'
     - id: runtime-lab-web-approval
       name: ./fixture-web-approval.mjs

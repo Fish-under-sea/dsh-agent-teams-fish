@@ -6,6 +6,10 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const STAMP = 'lib/git-artifact-stamp.json'
 const REQUIRED = ['lib/index.js', 'lib/client.js', 'lib/types/index.d.ts', 'lib/types/client/index.d.ts']
+// Vendored as a dsh-fish workspace member: the lockfile lives at the monorepo
+// root, so this package has no local pnpm-lock.yaml. Config inputs that are
+// absent from the package are skipped instead of failing the build; in a
+// standalone checkout every listed file exists and the gate is unchanged.
 const CONFIG = ['tsconfig.json', 'tsconfig.client.json', 'tsdown.config.ts', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'scripts/clean-build.mjs', 'scripts/git-artifacts.mjs']
 function files(root, directory) {
   return readdirSync(join(root, directory), { withFileTypes: true }).flatMap(entry => {
@@ -39,7 +43,7 @@ function current(root) {
   for (const path of REQUIRED) if (!existsSync(join(root, path))) throw new Error(`Missing Git artifact: ${path}; run pnpm build`)
   const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
   const settings = JSON.stringify({ name: pkg.name, version: pkg.version, type: pkg.type, exports: pkg.exports, devDependencies: pkg.devDependencies, dependencies: pkg.dependencies, build: pkg.scripts?.build })
-  return { schema: 1, source: digest(root, [...files(root, 'src'), ...CONFIG], settings), output: digest(root, files(root, 'lib').filter(path => path !== STAMP)) }
+  return { schema: 1, source: digest(root, [...files(root, 'src'), ...CONFIG.filter(path => existsSync(join(root, path)))], settings), output: digest(root, files(root, 'lib').filter(path => path !== STAMP)) }
 }
 export function writeGitArtifactStamp(root) {
   writeFileSync(join(root, STAMP), JSON.stringify(current(root), null, 2) + '\n')

@@ -1,6 +1,6 @@
 # 来源与署名（NOTICE）
 
-本仓库是 **dsh-agent-teams** 插件的**补充版（fork）**，**不是原创项目**。
+本包是 **dsh-agent-teams** 插件的**补充版（fork）**，**不是原创项目**。自 2.0.0 起作为 [Fish-under-sea/dsh-fish](https://github.com/Fish-under-sea/dsh-fish) 聚合仓库的工作区成员 `packages/dsh-agent-teams-fish` 维护与发布。
 
 ## 原始项目
 
@@ -13,9 +13,9 @@
 | 原仓库 | <https://github.com/NanmiCoder/dsh-agent-teams> |
 | npm 包名 | `@nanmicoder/dsh-agent-teams` |
 | 许可证 | **MIT** |
-| 本版基线 | 上游 tag **v0.1.29**（commit `369c278`） |
+| 本版基线 | 上游 tag **v0.1.33**（前序基线 `v0.1.29` / `v0.1.31`） |
 
-## 本版（Fish-under-sea/dsh-agent-teams-fish）做了什么
+## 本版（dsh-agent-teams-fish）做了什么
 
 只做**增量补充**，未改动上游的团队协作逻辑（花名册、任务 DAG、调度、质量门、信箱、面板主体交互）：
 
@@ -31,14 +31,20 @@
 10. **第二轮厂商素材**（2026-10-08）—— 厂商命名空间 9 → 15，厂商素材 108 → 265 张；`audio` / `video` 两个此前只登记、未出图的岗位桶补齐（10 个厂商）；`member-<vendor>-v2.png` 与高清立绘全套换成新的 15 张全身立绘。素材分两档：10 个厂商有「厂商 × 岗位」全套，`meta` / `mistral` / `rwkv` / `seed` / `ernie` 只有通用图与立绘
 11. **高清预览族**（2026-10-08，同一轮）—— 点开的小图/大图拆成两份：列表仍是 256×256 PNG，点击放大改用**去背后的原分辨率**画面（岗位/队长 1024×1024、厂商立绘长边 ≤2048），编成 WebP（质量 92、带 alpha）。宿主端为 `member-` / `team-lead-` 族加了按扩展名探测，所以客户端请求的 `.png` 名字能命中随包的 `.webp`；原先 512×512 的 PNG 立绘被高清 WebP 取代
 
+## 2.0.0：并入 dsh-fish 聚合仓库
+
+- 源码、构建产物（`lib/`）、美术素材、脚本与技能整体并入 `packages/dsh-agent-teams-fish`，成为与其它成员同等的工作区子包；包名保持 `@fish-under-sea/dsh-agent-teams-fish`，版本随聚合统一为 **2.0.0**。上游基线仍是 v0.1.29（commit `369c278`），本轮不同步新的上游代码。
+- `repository` / `homepage` / `bugs` 指向聚合仓库；新增聚合图标 `icon.png` 与插件清单元数据 `locale/zh.json`、`locale/en.json`（meta.title / meta.description）。
+- `scripts/git-artifacts.mjs` 的构建门禁容忍包级 `pnpm-lock.yaml` 缺失（聚合仓库的锁文件在根目录）；`pnpm-workspace.yaml` 保留为 `scripts/compatibility.mjs` 与 doctor 的兼容性策略清单。团队协作逻辑未改动。
+
 ## 原作者的权利
 
 - 插件全部功能与代码的著作权归**原作者**所有。
-- 本仓库**完整保留**上游 `LICENSE` 原文与版权声明，未做任何修改。
+- 本包**完整保留**上游 `LICENSE` 原文与版权声明，未做任何修改。
 - 上游原始 README 完整保留为 [`README.original.md`](README.original.md) 与 [`README_ZH.original.md`](README_ZH.original.md)，未做任何修改。
-- 上游 `CONTRIBUTING.md` 原样保留。
+- 上游 `CONTRIBUTING.md` 不随聚合分发；开发流程以聚合仓库为准。
 - 本版新增代码同样以 **MIT** 发布；再分发时请保留本文件与上游署名。
-- `package.json` 只改身份字段：包名为本版的 **`dsh-agent-teams-fish`**（上游包名 `@nanmicoder/dsh-agent-teams` 属原作者，本版无法沿用），`repository` / `homepage` / `bugs` 指向本仓库；**版本 `1.1.0`、`author`、`license` 的署名关系保持上游不变**。
+- `package.json` 只改身份字段：包名为本版的 **`@fish-under-sea/dsh-agent-teams-fish`**（上游包名 `@nanmicoder/dsh-agent-teams` 属原作者，本版无法沿用），`repository` / `homepage` / `bugs` 指向聚合仓库 dsh-fish；**版本 `2.0.0` 随聚合统一，`author`、`license` 的署名关系保持上游不变**。
 - 包名牵动三处必须同步，否则插件加载失败：`package.json` 的 `name`、`cordis.patch.yml` 的插件行 `name`、客户端包 `lib/client.js` 的注册 `id`（不一致会报 `loaded without registering`）。
 
 ## 美术素材与商标
@@ -46,4 +52,9 @@
 - **0.3.1 起本仓库随包分发美术素材**：`assets/agent-teams/` 含厂商素材（岗位头像 + 点击放大的高清图 + 厂商通用头像/立绘 + 队长头像/高清 + 商标 SVG）。2026-10-08 第二轮后共 **265 张厂商素材 / 约 28.6 MB**（100 张岗位头像 PNG + 100 张岗位高清 WebP + 15 张厂商通用 PNG + 15 张厂商立绘高清 WebP + 10 张队长头像 PNG + 10 张队长高清 WebP + 15 个商标 SVG），加上上游自带的 15 张内置素材，共 **280 个文件**。
 - 角色图是各家角色的 **AI 二次创作**；商标 SVG 是在 simple-icons（`minimax` / `meta` / `mistralai`）与 LobeHub icons（`rwkv` / `bytedance` / `wenxin`）等图标集的单色 path 上按各厂商品牌色着色的**各厂商商标**。两者**版权均归各厂商所有**，随包分发**仅供个人学习与本地使用**。
 - 若你**商用或再分发**（包括把本包再发布到公共 registry、镜像站、或打包进商业产品），请自行评估并取得相应授权 —— 本仓库不代为授权。
-- 想整套换画风仍可用 `artworkDir` 目录覆盖随包素材，命名与降级规则见 [`README.md`](README.md) 的「配置」与「美术系统」。
+- 想整套换画风仍可用 `artworkDir` 目录覆盖随包素材，命名与降级规则见 [`README.md`](README.md) 与 `src/artwork-source.ts`。
+
+## 3.1.0：追平上游 v0.1.33 与 DSH 0.2.2-rc.5
+
+- 合入上游 `v0.1.32`–`v0.1.33` 新增的跨工作区全局控制台（`TeamConsole`）、运行态控制面（`runtime-control` / `RuntimeControls`）、成员详情与原生 DSH `telemetry` 投影（`MemberInspector` / `telemetry.ts`）、双模型 Web 路由鉴权及 Porcelain Mist Glass 样式体系。
+- 保留全部 Fish 定制层（18 厂商美术、`artworkDir`、高清预览与队长路由跟随、「启用AgentTeam」开关接管、`subagentModelSelectionPolicy` 校验），并与专属仓库 [Fish-under-sea/dsh-agent-teams-fish](https://github.com/Fish-under-sea/dsh-agent-teams-fish) 保持同步。

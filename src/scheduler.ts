@@ -16,9 +16,14 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, AgentStatus } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { join } from 'node:path'
-import { deliverToMember } from './members.ts'
+import { deliverToMember, steerCaptainReport } from './members.ts'
+import { nearestLiveLead } from './lineage.ts'
+import { appendTeamEvent, captainSessionOf } from './events.ts'
 import { isCurrentMail, mailboxPrompt } from './mailbox.ts'
 import {
+  appendMailbox,
+  createMessage,
+  readMailbox,
   markMailboxDelivered,
   discardMailboxMessages,
   beginTaskAttempt,
@@ -26,16 +31,18 @@ import {
   claimMailboxDelivery,
   findTeamByParticipant,
   invalidateTaskAttempt,
+  isTeamSuspended,
   readTeam,
   readPendingMailbox,
   releaseMailboxDelivery,
+  reviewAssigneeError,
   unsatisfiedDependencies,
   withTeamLock,
   writeTeam,
 } from './state.ts'
 import { contractStaleness, isVerdictKind, taskKindOf, verdictScopePatterns } from './quality-gates.ts'
 import { digestWorkspacePaths, snapshotWorkspacePaths } from './artifacts.ts'
-import type { TeamMember, TeamState, TeamTask } from './types.ts'
+import type { TeamMember, TeamMessage, TeamState, TeamTask } from './types.ts'
 
 /** Per-dependency output cap in the assignment prompt. */
 export const DEPENDENCY_OUTPUT_MAX_CHARS = 2_000
@@ -53,6 +60,10 @@ export interface TeamScheduler {
   kickTeam(workspace: string, teamId: string, captain?: Agent): Promise<void>
   /** Try to flush fallback mail or give one member one ready task. */
   kickMember(workspace: string, teamId: string, memberName: string, captain?: Agent): Promise<void>
+  /** Clear a parked open-attempt marker so an explicit resume can wake the member. */
+  clearParkedAttempt(memberId: string): void
+  /** Mark an already-resumed open attempt as owned so a post-resume kick never rotates its attemptId. */
+  parkAttempt?(memberId: string, attemptId: string): void
 }
 
 /** One completed recursive dependency shown to the assignee. */
@@ -77,6 +88,7 @@ export interface DispatchTicket {
   readonly previousAttempt?: number
   readonly previousAttemptId?: string
   readonly previousResult?: Pick<TeamTask, 'output' | 'verdict' | 'findings' | 'changedPaths' | 'acceptanceResults' | 'commandsRun'>
+  readonly handoffProgress?: TeamTask['handoffProgress']
   readonly subject: string
   readonly description?: string
   readonly teamDescription?: string
@@ -202,7 +214,8 @@ function ownedOpenTask(tasks: readonly TeamTask[], memberName: string): TeamTask
 function nextReadyTask(tasks: readonly TeamTask[], memberName: string): TeamTask | undefined {
   const ready = tasks.filter(task => task.status === 'pending'
     && task.reassigning !== true
-    && unsatisfiedDependencies([...tasks], task.dependencies).length === 0)
+    && unsatisfiedDependencies([...tasks], task.dependencies).length === 0
+    && (task.kind !== 'review' || reviewAssigneeError(tasks, task.reviewedTaskId, memberName) === undefined))
   return ready.find(task => task.assignee === memberName)
     ?? ready.find(task => task.assignee === undefined)
 }
@@ -219,6 +232,7 @@ export function assignmentPrompt(
   const protocol = ticket.profileProtocol?.trim() || '(none)'
   const executionPrompt = ticket.executionPrompt?.trim()
   const kind = ticket.kind?.trim() || 'work'
+  const progress = ticket.handoffProgress
   const staleWorkOrder = workOrderWarnings.length === 0
     ? ''
     : `\nBefore you edit anything: this auto-generated work order was derived from a workspace that has since changed.\n${workOrderWarnings.map((warning) => `- ${warning}`).join('\n')}\nRe-read the cited files first, locate the code by content anchor rather than by any position, and report a blocker instead of editing a target that no longer exists.\n`
@@ -256,7 +270,7 @@ ${executionPrompt}
 Completed dependency results:
 ${formatDependencyOutputs(ticket.dependencyOutputs)}
 
-Task: ${ticket.taskId}${seed} — ${ticket.subject}${description}
+Task: ${ticket.taskId}${seed} — ${ticket.subject}${description}${progress === undefined ? '' : `\n\nPrevious worker ${progress.from}, attempt ${progress.attempt}, reported this progress. Verify it before continuing:\n${progress.text}\n`}
 ${staleWorkOrder}${contract === '' ? '' : `\nContract:\n${contract}\n`}
 ${structuredCompletion}
 Attempt: ${ticket.attempt}
@@ -298,10 +312,18 @@ export function installTeamScheduler(ctx: Context, config: SchedulerConfig): Tea
   }
 
   const runtime: TeamScheduler = {
+    clearParkedAttempt(memberId) {
+      if (memberId !== '') parkedAttempts.delete(memberId)
+    },
+
+    parkAttempt(memberId, attemptId) {
+      if (memberId !== '' && attemptId !== '') parkedAttempts.set(memberId, attemptId)
+    },
+
     async kickTeam(workspace, teamId, suppliedCaptain) {
       const stateRoot = stateRootOf(workspace, config)
       const team = await readTeam(stateRoot, teamId)
-      if (team === undefined || team.halted === true || team.phase === 'staged') return
+      if (team === undefined || isTeamSuspended(team) || team.phase === 'staged') return
       const captain = liveCaptain(ctx, team.captainSessionId, suppliedCaptain)
       if (captain === undefined) return
       for (const member of team.members) {
@@ -315,7 +337,7 @@ export function installTeamScheduler(ctx: Context, config: SchedulerConfig): Tea
       const queueKey = memberQueueKey(stateRoot, teamId, memberName)
       await serializeMember(queueKey, async () => {
         let team = await readTeam(stateRoot, teamId)
-        if (team === undefined || team.halted === true || team.phase === 'staged') return
+        if (team === undefined || isTeamSuspended(team) || team.phase === 'staged') return
         const captain = liveCaptain(ctx, team.captainSessionId, suppliedCaptain)
         if (captain === undefined) return
         let member = team.members.find(candidate => candidate.name === memberName && candidate.status !== 'removed')
@@ -352,7 +374,7 @@ export function installTeamScheduler(ctx: Context, config: SchedulerConfig): Tea
 
         const ticket = await withTeamLock(teamLockKey(stateRoot, team.id), async (): Promise<DispatchTicket | undefined> => {
           const fresh = await readTeam(stateRoot, team!.id)
-          if (fresh === undefined || fresh.halted === true || fresh.phase === 'staged') return undefined
+          if (fresh === undefined || isTeamSuspended(fresh) || fresh.phase === 'staged') return undefined
           const currentMember = fresh.members.find(candidate => candidate.name === memberName && candidate.status !== 'removed')
           if (currentMember === undefined || !isMemberAvailable(ctx, currentMember)) return undefined
           const owned = ownedOpenTask(fresh.tasks, currentMember.name)
@@ -407,6 +429,7 @@ export function installTeamScheduler(ctx: Context, config: SchedulerConfig): Tea
             attempt: task.attempt ?? 1,
             attemptId,
             previousAssignee,
+            ...task.handoffProgress?.to === currentMember.name ? { handoffProgress: task.handoffProgress } : {},
             recoveredOwned: recoverOwned,
             ...previousResult === undefined ? {} : { previousResult },
             ...previousStatus === undefined ? {} : { previousStatus },
@@ -486,6 +509,55 @@ export function installTeamScheduler(ctx: Context, config: SchedulerConfig): Tea
     },
   }
 
+  const notifyParkedAttempt = async (stateRoot: string, teamId: string, agent: Agent): Promise<void> => {
+    const prepared = await withTeamLock(teamLockKey(stateRoot, teamId), async () => {
+      const fresh = await readTeam(stateRoot, teamId)
+      const current = fresh?.members.find(candidate => candidate.id === agent.id && candidate.status !== 'removed')
+      if (fresh === undefined || current === undefined || current.status !== 'idle'
+        || isTeamSuspended(fresh) || fresh.phase === 'staged' || current.stopping === true) return
+      const owned = ownedOpenTask(fresh.tasks, current.name)
+      if (owned?.attemptId === undefined || owned.attemptId !== parkedAttempts.get(agent.id)
+        || owned.reassigning === true) return
+      // Mail history, not the process-local park marker, dedupes notices
+      // across acknowledgement, re-parking and scheduler replacement.
+      const id = `parked-attempt:${JSON.stringify([current.id, owned.id, owned.attemptId])}`
+      const inbox = await readMailbox(stateRoot, fresh.id, CAPTAIN_KEY)
+      if (inbox.some(item => item.id === id)) return
+      const content = `Member "${current.name}" is idle with open task ${owned.id}`
+        + ` (attempt ${owned.attempt ?? 1}, attempt_id ${owned.attemptId}).`
+        + ' Scheduling is parked; use agent_teams_reassign_task to resume.'
+      const message: TeamMessage = {
+        ...createMessage(current.name, CAPTAIN_KEY, content),
+        id,
+        sourceTaskId: owned.id,
+        sourceAttemptId: owned.attemptId,
+        sourceTaskStatus: owned.status,
+        deliveryClaimedAt: Date.now(),
+      }
+      await appendMailbox(stateRoot, fresh.id, CAPTAIN_KEY, message)
+      appendTeamEvent(ctx, captainSessionOf(ctx, fresh.captainSessionId, agent.session), 'agent-teams/message-sent', {
+        teamId: fresh.id,
+        messageId: message.id,
+        from: current.name,
+        to: CAPTAIN_KEY,
+        content: message.content,
+        ts: message.ts,
+      })
+      return { captainSessionId: fresh.captainSessionId, members: fresh.members, memberName: current.name, message }
+    })
+    // A steer may synchronously start a turn; all host calls stay outside the lock.
+    if (prepared !== undefined) {
+      const captain = nearestLiveLead(ctx, prepared)
+      const delivered = captain !== undefined && steerCaptainReport(
+        captain, prepared.memberName, prepared.message.content,
+        mailboxPrompt(teamId, CAPTAIN_KEY, [prepared.message]),
+      )
+      await withTeamLock(teamLockKey(stateRoot, teamId), () => delivered
+        ? markMailboxDelivered(stateRoot, teamId, CAPTAIN_KEY, [prepared.message.id])
+        : releaseMailboxDelivery(stateRoot, teamId, CAPTAIN_KEY, [prepared.message.id]))
+    }
+  }
+
   const syncMemberStatus = async (agent: Agent, status: AgentStatus): Promise<void> => {
     const workspace = agent.session.header.cwd ?? process.cwd()
     const stateRoot = stateRootOf(workspace, config)
@@ -505,7 +577,7 @@ export function installTeamScheduler(ctx: Context, config: SchedulerConfig): Tea
       let requeued = false
       await withTeamLock(teamLockKey(stateRoot, located.id), async () => {
         const fresh = await readTeam(stateRoot, located.id)
-        if (fresh === undefined || fresh.captainSessionId !== agent.id) return
+        if (fresh === undefined || fresh.captainSessionId !== agent.id || isTeamSuspended(fresh)) return
         for (const task of fresh.tasks) {
           if (task.assignee !== CAPTAIN_KEY
             || task.status === 'completed'
@@ -530,18 +602,27 @@ export function installTeamScheduler(ctx: Context, config: SchedulerConfig): Tea
       const current = fresh?.members.find(candidate => candidate.id === agent.id && candidate.status !== 'removed')
       if (fresh === undefined || current === undefined) return
       const next = status === 'running' ? 'working' : 'idle'
+      // Guidance can wake the member without replacing its parked attempt.
       if (next === 'idle') {
         const owned = ownedOpenTask(fresh.tasks, current.name)
         if (owned?.attemptId === undefined) parkedAttempts.delete(agent.id)
         else parkedAttempts.set(agent.id, owned.attemptId)
-      } else {
-        parkedAttempts.delete(agent.id)
+      }
+      if (next === 'working' && current.lastError !== undefined) {
+        delete current.lastError
+        current.status = next
+        await writeTeam(stateRoot, fresh)
+        return
       }
       if (current.status === next) return
       current.status = next
       await writeTeam(stateRoot, fresh)
     })
-    if (status === 'idle') await runtime.kickMember(workspace, located.id, member.name)
+    if (status === 'idle') {
+      await runtime.kickMember(workspace, located.id, member.name)
+      // Wait for the member lane before deciding whether its attempt stayed parked.
+      await notifyParkedAttempt(stateRoot, located.id, agent)
+    }
   }
 
   ctx.on('agent/status', ({ agent, status }) => {

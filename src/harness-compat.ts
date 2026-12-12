@@ -12,8 +12,8 @@ import { installModelSelection, type Agent, type AgentOptions, type ModelSelecti
 import type { ContentBlock, MessageId, MessageSource, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import * as dshSession from '@deepseek-ai/dsh-session'
-import type { Session, SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
-import { SubagentError } from '@deepseek-ai/dsh-subagent'
+import type { Session, SessionEvent, SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
+import * as dshSubagent from '@deepseek-ai/dsh-subagent'
 import { BUILTIN_DENY_TOOLS, resolveMemberToolFilter, type MemberToolFilter } from './tool-policies.ts'
 
 /**
@@ -41,6 +41,87 @@ interface RuntimeBoundary {
   sendMessage?: Send
   [hostPromptQueue]?: Queue
   [hostPromptDeliver]?: Deliver
+}
+
+/**
+ * Audited 0.2.2-rc.2 tree manager seam. Upstream removed the symbol adapter
+ * without a public host-authored FIFO replacement. All native model/browser
+ * delivery converges on deliverToMember; keep that receiver, authorization,
+ * cancellation, provenance and wake/restore transaction intact.
+ * Source: dsh-v0.2.2-rc.2 subagent/src/{index,manager}.ts.
+ */
+interface TreeActivation {
+  childId: SessionId
+  root: Agent
+  ancestors: readonly SessionId[]
+  /** Harness 0.2.3-alpha.2+ marks temporary cold selectModel() activations as maintenance. */
+  maintenance?: boolean
+}
+interface TreeDeliveryOptions {
+  source: MessageSource
+  signal: AbortSignal
+  delivery: 'queue' | 'steer'
+  authorize?: () => void
+}
+type TreeDeliver = (root: Agent, childId: SessionId, content: ContentBlock[], options: TreeDeliveryOptions) => Promise<MessageId>
+interface TreeManager {
+  deliverToMember: TreeDeliver
+  resident: ReadonlyMap<SessionId, TreeActivation>
+  dispose: (activation: TreeActivation) => Promise<void>
+}
+interface TreeBoundary {
+  rootOf: (caller: Agent) => Agent
+  manager: TreeManager
+}
+interface TreeWork {
+  root: Agent
+  branch: readonly SessionId[]
+  controller: AbortController
+  settled: Promise<void>
+}
+const treeWork = new WeakMap<TreeManager, Set<TreeWork>>()
+
+function treeBoundary(runtime: Context['subagents']): TreeBoundary | undefined {
+  const tree = runtime as unknown as TreeBoundary & { prompt?: unknown }
+  if (typeof tree.rootOf !== 'function' || typeof tree.prompt !== 'function') return undefined
+  if (typeof tree.manager?.deliverToMember !== 'function' || typeof tree.manager.dispose !== 'function'
+      || !(tree.manager.resident instanceof Map)) return unsupported('missing audited tree delivery manager')
+  return tree
+}
+
+/** Track exact branch work before its first await so a targeted stop can join it. */
+function trackTreeWork<T>(
+  manager: TreeManager, root: Agent, branch: readonly SessionId[], signal: AbortSignal,
+  operation: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const pending = treeWork.get(manager) ?? new Set<TreeWork>()
+  treeWork.set(manager, pending)
+  const controller = new AbortController()
+  let finish!: () => void
+  const settled = new Promise<void>(resolve => { finish = resolve })
+  const work = { root, branch, controller, settled }
+  pending.add(work)
+  try {
+    return operation(AbortSignal.any([signal, controller.signal])).finally(() => { pending.delete(work); finish() })
+  } catch (error) {
+    pending.delete(work)
+    finish()
+    throw error
+  }
+}
+
+function deliverTreePrompt(
+  runtime: Context['subagents'], tree: TreeBoundary, parent: Agent, childId: SessionId,
+  content: ContentBlock[], source: MessageSource, signal: AbortSignal, delivery: 'queue' | 'steer',
+): Promise<MessageId> {
+  const root = tree.rootOf.call(runtime, parent)
+  return tree.manager.deliverToMember.call(tree.manager, root, childId, content, {
+    source, signal, delivery,
+    // Recheck the exact live caller immediately before native inbox acceptance.
+    authorize: () => {
+      if (tree.rootOf.call(runtime, parent) !== root) throw new dshSubagent.SubagentError('AgentTeams caller left its subagent tree', 'UNAUTHORIZED')
+    },
+  })
 }
 
 /** Version-independent creation contract; legacy-only options stay at this seam. */
@@ -72,7 +153,9 @@ export async function startMember(runtime: Context['subagents'], spec: MemberSta
   const host = runtime as unknown as CreationBoundary
   if (typeof host.startActivation === 'function') {
     const { persona: _persona, toolFilter: _filter, ...request } = spec.request
-    const activation = await host.startActivation.call(runtime, { ...spec, request, delivery: 'parent' })
+    const activation = await Reflect.apply(host.startActivation, runtime, [treeBoundary(runtime) === undefined
+      ? { ...spec, request, delivery: 'parent' }
+      : { provider: spec.provider, label: spec.label, ...request, signal: spec.signal, delivery: 'parent' }]) as { childId: SessionId; result: Promise<unknown> }
     // Preserve native settlement as the missing-report/error fallback on both
     // fresh and resumed activations. mailbox.ts deduplicates successful reports.
     void activation.result.catch(() => undefined)
@@ -82,9 +165,112 @@ export async function startMember(runtime: Context['subagents'], spec: MemberSta
   return host.startContinuable.call(runtime, spec)
 }
 
-/** Wrap every available creation API, restoring only this plugin's own methods. */
-export function guardSubagentCreation(ctx: Context, check: (parent: Agent) => void): void {
+/** Structural view of the Host delegation-depth API (absent on older hosts). */
+interface DelegationDepthView {
+  resolveMaxDepth?: (configured?: number | 'provider-managed') => unknown
+  delegationDepthOf?: (agent: Agent) => unknown
+}
+
+function nonNegativeInteger(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined
+}
+
+/**
+ * Effective Host delegation budget, or undefined when this host cannot report
+ * it.
+ *
+ * `resolveMaxDepth()` returns the Host setting (`subagent.maxDepth`); a
+ * delegation tool that declares its own `maxDepth` overrides it, and this
+ * plugin cannot read another plugin's tool configuration. The value is
+ * therefore advisory only (spawn-time warning): it must never pre-empt a
+ * creation the Host itself would admit. The authoritative numbers for the
+ * actionable refusal come from the thrown `SubagentDepthError` instead.
+ * @param runtime - the injected subagents service.
+ * @returns the Host depth setting, or undefined when unavailable/invalid.
+ */
+export function hostDelegationBudget(runtime: Context['subagents']): number | undefined {
+  const resolve = (runtime as unknown as DelegationDepthView).resolveMaxDepth
+  if (typeof resolve !== 'function') return undefined
+  try {
+    return nonNegativeInteger(resolve.call(runtime))
+  } catch {
+    // A host that refuses the configured shape keeps the advisory silent.
+    return undefined
+  }
+}
+
+/**
+ * Absolute delegation depth of one live agent: the Host function when present,
+ * the persisted session header otherwise. The header is the authoritative,
+ * monotone lower bound the Host itself uses, so the fallback cannot undercount.
+ * @param agent - the agent whose depth is read.
+ * @returns its non-negative depth, or `0` when neither source reports one.
+ */
+export function hostDelegationDepth(agent: Agent): number {
+  const read = (dshSubagent as unknown as DelegationDepthView).delegationDepthOf
+  if (typeof read === 'function') {
+    try {
+      const depth = nonNegativeInteger(read(agent))
+      if (depth !== undefined) return depth
+    } catch {
+      // Strict hosts reject an Agent without runtime options; the header is
+      // still there and carries the same persisted depth.
+    }
+  }
+  return nonNegativeInteger(agent.session?.header?.delegationDepth) ?? 0
+}
+
+/**
+ * Whether an error is the Host's own depth refusal. Duck-typed on purpose:
+ * older hosts may not export `SubagentDepthError`, and the class name plus the
+ * two numeric fields are the stable part of that contract.
+ * @param error - the error thrown by a creation call.
+ * @returns whether it is a Host depth refusal, narrowed to its numbers.
+ */
+export function isHostDepthRefusal(error: unknown): error is { attemptedDepth: number; maxDepth: number } {
+  if (error === null || typeof error !== 'object') return false
+  const candidate = error as { name?: unknown; attemptedDepth?: unknown; maxDepth?: unknown }
+  return candidate.name === 'SubagentDepthError'
+    && nonNegativeInteger(candidate.attemptedDepth) !== undefined
+    && nonNegativeInteger(candidate.maxDepth) !== undefined
+}
+
+/**
+ * Rewrite the Host's terse depth refusal into an actionable AgentTeams error.
+ * Every other error is returned unchanged, so provider, quota and contract
+ * failures keep their own text.
+ * @param error - the error thrown by a creation call.
+ * @param memberName - the delegating member, when the parent chain names one.
+ * @returns a new Error for a Host depth refusal, else the original error.
+ */
+export function explainDelegationRefusal(error: unknown, memberName: string | undefined): unknown {
+  if (!isHostDepthRefusal(error)) return error
+  const who = memberName === undefined ? 'an AgentTeams member' : `member "${memberName}"`
+  const detail = error instanceof Error ? error.message : String(error)
+  return new Error(
+    `AgentTeams: ${who} cannot delegate — the Host refused a child at delegation depth ${error.attemptedDepth} `
+    + `because its limit is ${error.maxDepth}. Raise the Host setting "Maximum recursion depth"`
+    + ` (Plugins → Subagent → Limits, config subagent.maxDepth) to at least ${error.attemptedDepth}. `
+    + 'memberMaxDepth only bounds how far AgentTeams members may go; it cannot raise the Host limit. '
+    + `If the Host limit cannot be changed, report to the captain instead of delegating. (host: ${detail})`,
+    { cause: error },
+  )
+}
+
+/**
+ * Wrap every available creation API, restoring only this plugin's own methods.
+ * @param ctx - the plugin context (injects `subagents`).
+ * @param check - the member-relative policy check, run before the Host call.
+ * @param onError - optional translator for a failed creation; the default
+ *   rethrows the Host error untouched.
+ */
+export function guardSubagentCreation(
+  ctx: Context,
+  check: (parent: Agent) => void,
+  onError?: (error: unknown, parent: Agent) => unknown,
+): void {
   const runtime = ctx.subagents as unknown as CreationBoundary
+  const tree = treeBoundary(ctx.subagents)
   ctx.effect(() => {
     const disposers: (() => void)[] = []
     for (const key of ['start', 'startContinuable', 'startActivation'] as const) {
@@ -92,9 +278,23 @@ export function guardSubagentCreation(ctx: Context, check: (parent: Agent) => vo
       if (typeof original !== 'function') continue
       const descriptor = Object.getOwnPropertyDescriptor(runtime, key)
       const guarded = async (...args: unknown[]): Promise<unknown> => {
-        const request = key === 'start' ? args[1] : (args[0] as MemberStartSpec).request
-        check((request as MemberStartSpec['request']).parent)
-        return Reflect.apply(original, ctx.subagents, args)
+        const request = key === 'start' ? args[1] : key === 'startActivation' && tree !== undefined
+          ? args[0] : (args[0] as MemberStartSpec).request
+        const parent = (request as MemberStartSpec['request']).parent
+        check(parent)
+        try {
+          if (key === 'startActivation' && tree !== undefined) {
+            const spec = args[0] as { signal: AbortSignal }
+            const root = tree.rootOf.call(ctx.subagents, parent)
+            const branch = [parent.id, ...tree.manager.resident.get(parent.id)?.ancestors ?? []]
+            return await trackTreeWork(tree.manager, root, branch, spec.signal, signal =>
+              Reflect.apply(original, ctx.subagents, [{ ...spec, signal }]) as Promise<unknown>)
+          }
+          return await Reflect.apply(original, ctx.subagents, args)
+        } catch (error: unknown) {
+          if (onError === undefined) throw error
+          throw onError(error, parent)
+        }
       }
       Object.defineProperty(runtime, key, { value: guarded, writable: true, configurable: true })
       disposers.push(() => {
@@ -124,7 +324,9 @@ export function installMemberModelSelection(
   ref: { current: ModelSelection; assembled?: ModelSelection },
 ): () => void {
   const install = installModelSelection as unknown as (ctx: Context, ref?: unknown) => () => void
-  return install.length >= 2 ? install(childCtx, ref) : install(childCtx)
+  // 0.2.2-rc.3 keeps the caller-owned selection ref; older hosts ignore the
+  // extra argument, so always forward it instead of guessing by arity.
+  return install(childCtx, ref)
 }
 
 function boundary(runtime: Context['subagents']): RuntimeBoundary {
@@ -243,6 +445,39 @@ export function sessionOwnEvents(session: Session): readonly SessionEvent[] {
   return legacy.events.slice(legacy.header.seedLength ?? 0)
 }
 
+/**
+ * Search child-owned history in bounded reads on hosts with ranged snapshots.
+ * Stop at the first match in the requested direction without copying the full log.
+ */
+export function findOwnSessionEvent(
+  session: Session,
+  matches: (event: SessionEvent) => boolean,
+  options: { order?: 'oldest' | 'newest'; fromSeq?: number } = {},
+): SessionEvent | undefined {
+  const { order = 'oldest', fromSeq = 0 } = options
+  const start = Math.max(session.inheritedEventCount, fromSeq)
+  const end = session.seq
+  const search = (events: readonly SessionEvent[]) => {
+    if (order === 'oldest') return events.find(matches)
+    for (let i = events.length - 1; i >= 0; i--) {
+      const event = events[i]!
+      if (matches(event)) return event
+    }
+  }
+  if (typeof session.snapshotEvents !== 'function' || !Number.isSafeInteger(start) || !Number.isSafeInteger(end)) {
+    return search(sessionOwnEvents(session))
+  }
+  const batchSize = 256
+  let cursor: number = order === 'oldest' ? start : end
+  while (order === 'oldest' ? cursor < end : cursor > start) {
+    const from = order === 'oldest' ? cursor : Math.max(start, cursor - batchSize)
+    const to = order === 'oldest' ? Math.min(end, cursor + batchSize) : cursor
+    const event = search(session.snapshotEvents(from as SessionLogOffset, to as SessionLogOffset))
+    if (event !== undefined) return event
+    cursor = order === 'oldest' ? to : from
+  }
+}
+
 /** Legacy hosts log each chunk separately; current hosts embed the committed stream. */
 export function outputLimitTurn(event: SessionEvent): number | undefined {
   const record = event as SessionEvent | {
@@ -259,19 +494,19 @@ export function outputLimitTurn(event: SessionEvent): number | undefined {
   }
 }
 
-/** 读取宿主冻结的会话策略，旧版没有投影服务时检查本会话日志。 */
-export function assertMemberModelSelection(ctx: Context, captain: Agent, route: { provider: string; model: string }): void {
+/** 读取官方 subagent 冻结在本会话的允许模型名单；没有策略时返回 undefined。 */
+export function memberModelSelectionPolicy(ctx: Context, session: Session): { provider: string; model: string }[] | undefined {
   const projections = ctx.get?.('sessionProjections') as {
     stateOf(session: Session, key: string): unknown
   } | undefined
-  const session = captain.session as unknown as { ownEvents?: () => readonly SessionEvent[]; events?: readonly SessionEvent[] }
-  const projected = projections?.stateOf(captain.session, 'subagentModelSelectionPolicy')
+  const hostSession = session as unknown as { ownEvents?: () => readonly SessionEvent[]; events?: readonly SessionEvent[] }
+  const projected = projections?.stateOf(session, 'subagentModelSelectionPolicy')
   const policy = projected === undefined
-    ? (typeof session.ownEvents === 'function' || Array.isArray(session.events))
-      ? (sessionOwnEvents(captain.session) as readonly { type: string; data: unknown }[]).find(event => event.type === 'subagent/model-selection-policy')?.data
+    ? (typeof hostSession.ownEvents === 'function' || Array.isArray(hostSession.events))
+      ? (sessionOwnEvents(session) as readonly { type: string; data: unknown }[]).find(event => event.type === 'subagent/model-selection-policy')?.data
       : undefined
     : projected
-  if (policy === undefined || policy === null) return
+  if (policy === undefined || policy === null) return undefined
   const routes: unknown = projected === undefined
     ? (policy as { allowedModels?: unknown }).allowedModels
     : policy
@@ -280,9 +515,25 @@ export function assertMemberModelSelection(ctx: Context, captain: Agent, route: 
     || !('provider' in candidate) || typeof candidate.provider !== 'string' || candidate.provider.length === 0
     || !('model' in candidate) || typeof candidate.model !== 'string' || candidate.model.length === 0
   ))) throw new Error('agent-teams: invalid captured subagent model selection policy')
+  return routes.map(candidate => ({ provider: candidate.provider, model: candidate.model }))
+}
+
+/** 读取宿主冻结的会话策略，旧版没有投影服务时检查本会话日志。 */
+export function assertMemberModelSelection(ctx: Context, captain: Agent, route: { provider: string; model: string }): void {
+  const routes = memberModelSelectionPolicy(ctx, captain.session)
+  if (routes === undefined) return
   if (!routes.some(candidate => candidate.provider === route.provider && candidate.model === route.model)) {
     throw new Error(`agent-teams: child LLM route "${route.provider}/${route.model}" is not allowed for this Session; choose a route from list_subagent_models`)
   }
+}
+
+/** rc.2 summaries use tree names; the new structured reason owns the outcome. */
+export function successfulSubagentSettlement(source: MessageSource | undefined): source is Extract<MessageSource, { kind: 'subagent-settled' }> {
+  if (source?.kind !== 'subagent-settled') return false
+  const current = source as typeof source & { stopReason?: string }
+  return current.stopReason === undefined
+    ? source.summary === `Background subagent ${source.senderSessionId} finished and will do no further work unless you send it more.`
+    : current.stopReason === 'completed'
 }
 
 /** Install before the first request, including cold resume, with HMR cleanup. */
@@ -298,7 +549,7 @@ export function installContinuableMemberSetup(ctx: Context, setup: Setup): void 
     })
     return
   }
-  if ((typeof runtime[hostPromptQueue] !== 'function' && typeof runtime[hostPromptDeliver] !== 'function') || typeof runtime.sendMessage !== 'function') {
+  if (treeBoundary(ctx.subagents) === undefined && ((typeof runtime[hostPromptQueue] !== 'function' && typeof runtime[hostPromptDeliver] !== 'function') || typeof runtime.sendMessage !== 'function')) {
     return unsupported('missing continuable setup and modern host queue')
   }
   const installed = new WeakSet<Agent>()
@@ -362,6 +613,8 @@ export async function queueMemberPrompt(
 ): Promise<MessageId> {
   const host = boundary(runtime)
   const source = agentTeamsSource({ kind: 'agent-teams' }, observedSessionFormatVersion(parent))
+  const tree = treeBoundary(runtime)
+  if (tree !== undefined) return deliverTreePrompt(runtime, tree, parent, childId, content, source, signal, 'queue')
   if (typeof host.followup === 'function') {
     return host.followup.call(runtime, parent, childId, content, { source, signal })
   }
@@ -379,6 +632,8 @@ export async function steerMemberPrompt(
 ): Promise<MessageId> {
   const host = boundary(runtime)
   const source = agentTeamsSource({ kind: 'agent-teams' }, observedSessionFormatVersion(live ?? parent))
+  const tree = treeBoundary(runtime)
+  if (tree !== undefined) return deliverTreePrompt(runtime, tree, parent, childId, content, source, signal, 'steer')
   const deliver = host[hostPromptDeliver]
   if (typeof deliver === 'function') return deliver.call(runtime, parent, childId, content, source, signal, 'steer')
   if (typeof host.sendMessage === 'function') return host.sendMessage.call(runtime, parent, childId, content, { signal })
@@ -398,6 +653,35 @@ export function guardSubagentDelivery(
   ctx: Context, isRetired: (sender: Agent, targetId: SessionId) => Promise<boolean>,
 ): void {
   const runtime = ctx.subagents
+  const tree = treeBoundary(runtime)
+  if (tree !== undefined) {
+    const manager = tree.manager
+    ctx.effect(() => {
+      const original = manager.deliverToMember
+      const descriptor = Object.getOwnPropertyDescriptor(manager, 'deliverToMember')
+      let active = true
+      const guarded: TreeDeliver = async (root, childId, content, options) => {
+        if (!active) return original.call(manager, root, childId, content, options)
+        const branch = [childId, ...manager.resident.get(childId)?.ancestors ?? []]
+        return trackTreeWork(manager, root, branch, options.signal, async signal => {
+          signal.throwIfAborted()
+          if (await isRetired(root, childId)) {
+            throw new dshSubagent.SubagentError(`AgentTeams member "${childId}" was retired and cannot be resumed`, 'NOT_RESUMABLE')
+          }
+          signal.throwIfAborted()
+          return original.call(manager, root, childId, content, { ...options, signal })
+        })
+      }
+      manager.deliverToMember = guarded
+      return () => {
+        active = false
+        if (Object.getOwnPropertyDescriptor(manager, 'deliverToMember')?.value !== guarded) return
+        if (descriptor === undefined) Reflect.deleteProperty(manager, 'deliverToMember')
+        else Object.defineProperty(manager, 'deliverToMember', descriptor)
+      }
+    }, 'agent-teams: tree retired member guard')
+    return
+  }
   const host = boundary(runtime)
   const legacy = host.followup
   const queue = host[hostPromptQueue]
@@ -416,7 +700,7 @@ export function guardSubagentDelivery(
     let active = true
     const check = async (sender: Agent, targetId: SessionId): Promise<void> => {
       if (active && await isRetired(sender, targetId)) {
-        throw new SubagentError(`AgentTeams member "${targetId}" was retired and cannot be resumed`, 'NOT_RESUMABLE')
+        throw new dshSubagent.SubagentError(`AgentTeams member "${targetId}" was retired and cannot be resumed`, 'NOT_RESUMABLE')
       }
     }
     const guardedLegacy: Followup = async (parent, childId, content, options) => {
@@ -507,7 +791,7 @@ export function memberToolFilter(maxDepth: number | undefined, knownTools: Reado
  */
 function unknownToolNames(error: unknown): string[] {
   const message = error instanceof Error ? error.message : String(error)
-  if (!message.includes('unknown global tool')) return []
+  if (!message.includes('unknown global tool') && !message.includes('unknown inherited tool')) return []
   return [...message.matchAll(/"([^"]+)"/g)].map(match => match[1] as string)
 }
 
@@ -560,6 +844,23 @@ export async function startMemberWithLenientFilter<T>(
 
 /** Targeted recursive cancellation renamed with the unified activation manager. */
 export async function drainMemberChildren(runtime: Context['subagents'], parent: Agent, ids: readonly SessionId[]): Promise<void> {
+  const tree = treeBoundary(runtime)
+  if (tree !== undefined) {
+    const root = tree.rootOf.call(runtime, parent)
+    const selected = new Set(ids)
+    // The native tree-wide drain also stops unrelated siblings and permanently
+    // closes the captain. Join only work in the selected creation branches.
+    const pending = [...treeWork.get(tree.manager) ?? []].filter(work => work.root === root && work.branch.some(id => selected.has(id)))
+    for (const work of pending) work.controller.abort()
+    await Promise.all(pending.map(work => work.settled))
+    const targets = [...tree.manager.resident.values()].filter(item => item.root === root
+      && item.maintenance !== true
+      && item.ancestors.includes(parent.id) && (selected.has(item.childId) || item.ancestors.some(id => selected.has(id))))
+    const results = await Promise.allSettled(targets.map(item => tree.manager.dispose.call(tree.manager, item)))
+    const failures = results.flatMap(result => result.status === 'rejected' ? [result.reason as unknown] : [])
+    if (failures.length) throw new AggregateError(failures, 'AgentTeams member teardown failed')
+    return
+  }
   const host = runtime as unknown as {
     drainChildren?: (parent: Agent, ids: readonly SessionId[]) => Promise<void>
     drainContinuableChildren?: (parent: Agent, ids: readonly SessionId[]) => Promise<void>
@@ -567,4 +868,92 @@ export async function drainMemberChildren(runtime: Context['subagents'], parent:
   const drain = host.drainChildren ?? host.drainContinuableChildren
   if (typeof drain !== 'function') return unsupported('missing targeted child drain')
   await drain.call(runtime, parent, ids)
+}
+
+/**
+ * Whether `childId` is currently held by a temporary Harness 0.2.3-alpha.2+
+ * cold maintenance restore (for example `ctx.subagents.selectModel()`).
+ * Maintenance restores must never be clobbered with an older `team.json` route
+ * or treated as a live working member.
+ */
+export function isMaintenanceActivation(runtime: Context['subagents'], childId: SessionId): boolean {
+  try {
+    const tree = treeBoundary(runtime)
+    return tree?.manager.resident.get(childId)?.maintenance === true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Safe provider listing for error diagnostics: `ctx.subagents.list()` was
+ * removed in Harness 0.2.2+, so feature-detect before calling.
+ */
+export function availableSubagentProviders(runtime: Context['subagents']): string[] {
+  const host = runtime as unknown as { list?: () => readonly string[] }
+  if (typeof host.list !== 'function') return []
+  try {
+    return [...host.list()]
+  } catch {
+    return []
+  }
+}
+
+/**
+ * Switch a continuable subagent's model via Harness 0.2.3-alpha.2+'s official
+ * `ctx.subagents.selectModel()` (handles both resident and cold children,
+ * flushes, and verifies durable readback without modifying `agentDefaultModel`).
+ */
+export async function selectSubagentModel(
+  runtime: Context['subagents'],
+  childId: SessionId,
+  selection: Readonly<{ provider: string; model: string; reasoningEffort?: unknown }>,
+  authority: { readonly kind: 'user' } | { readonly kind: 'ancestor'; readonly agent: Agent },
+  signal?: AbortSignal,
+): Promise<{ readonly supported: true; readonly selected: Readonly<{ provider: string; model: string; reasoningEffort?: unknown }> } | { readonly supported: false }> {
+  const host = runtime as unknown as {
+    selectModel?: (
+      id: SessionId,
+      next: Readonly<{ provider: string; model: string; reasoningEffort?: unknown }>,
+      auth: { readonly kind: 'user' } | { readonly kind: 'ancestor'; readonly agent: Agent },
+      sig?: AbortSignal,
+    ) => Promise<Readonly<{ provider: string; model: string; reasoningEffort?: unknown }>>
+  }
+  if (typeof host.selectModel !== 'function') return { supported: false }
+  const selected = await host.selectModel.call(runtime, childId, selection, authority, signal ?? new AbortController().signal)
+  return { supported: true, selected }
+}
+
+function getOptionalService(ctx: Context, name: string): unknown {
+  const candidate = ctx as unknown as { get?: (key: string) => unknown }
+  return typeof candidate.get === 'function' ? candidate.get(name) : undefined
+}
+
+/**
+ * Explicitly flush durable session events when the host exposes `ctx.sessions.flush`.
+ * Harness does not flush automatically on `turn/end`, so critical mutations
+ * (model switches, pause checkpoints, compaction) must flush explicitly.
+ */
+export async function flushAgentSession(ctx: Context, session: Session): Promise<void> {
+  const sessions = getOptionalService(ctx, 'sessions') as { flush?: (target: Session) => Promise<unknown> } | undefined
+  if (typeof sessions?.flush !== 'function') return
+  await sessions.flush(session)
+}
+
+/**
+ * Whether upstream DSH's built-in `agent-team` mode (`ctx.agentTeams`) is
+ * currently enabled on this root session alongside `@nanmicoder/dsh-agent-teams`.
+ */
+export function isOfficialAgentTeamEnabled(ctx: Context, agent: Agent | undefined): boolean {
+  if (agent === undefined) return false
+  const agentCtx = (agent as unknown as { ctx?: { get?: (key: string) => unknown } }).ctx
+  const official = (agentCtx?.get?.('agentTeams') ?? getOptionalService(ctx, 'agentTeams')) as {
+    isEnabled?: (caller: Agent) => boolean
+  } | undefined
+  if (typeof official?.isEnabled !== 'function') return false
+  try {
+    return official.isEnabled(agent) === true
+  } catch {
+    return false
+  }
 }

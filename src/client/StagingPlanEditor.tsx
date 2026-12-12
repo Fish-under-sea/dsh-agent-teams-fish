@@ -6,11 +6,13 @@
  * @module dsh-agent-teams/client/staging-plan
  */
 
-import { useCallback, useEffect, useId, useState, useSyncExternalStore, type FormEvent } from 'react'
+import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type FormEvent } from 'react'
 import type { ModelDirectory } from '@deepseek-ai/dsh-client-ui-model-selection/client'
 import { Menu, type MenuEntry } from '@deepseek-ai/dsh-client-ui-primitives'
-import type { ActivityMember, ActivityTask, ActivityTeam } from './activity-monitor.ts'
+import { requestActivityRefresh, type ActivityMember, type ActivityTask, type ActivityTeam } from './activity-monitor.ts'
+import { memberArtUrl } from './artwork.ts'
 import type { AgentTeamsTranslate } from './locales.ts'
+import { filterReasoningEfforts, reapplyStagedMemberDraft, type StagedMemberDraftFields } from './team-running.ts'
 import css from './ActivityPanel.module.css'
 
 const PLAN_URL = '/plugins/dsh-agent-teams/plan'
@@ -113,6 +115,7 @@ function effortMenuId(effort: string): string {
  */
 function StagedModelPicker({
   directory,
+  sessionId,
   provider,
   model,
   reasoningEffort,
@@ -121,6 +124,7 @@ function StagedModelPicker({
   t,
 }: {
   readonly directory: ModelDirectory
+  readonly sessionId: string
   readonly provider: string
   readonly model: string
   readonly reasoningEffort: string
@@ -128,10 +132,39 @@ function StagedModelPicker({
   readonly onChange: (selection: PlanModelSelection) => void
   readonly t: AgentTeamsTranslate
 }) {
-  const state = useSyncExternalStore(directory.store.subscribe, directory.store.getSnapshot)
+  const state = useSyncExternalStore(directory.store.subscribe, directory.store.getSnapshot, directory.store.getSnapshot)
   const [open, setOpen] = useState(false)
   const [pane, setPane] = useState<ModelMenuPane>('root')
-  const catalogRoutes = state.groups.flatMap((group) => group.models.map((candidate) => ({
+  // null = no official policy captured for this session: keep the full catalog.
+  const [allowedModels, setAllowedModels] = useState<readonly { provider: string; model: string }[] | null>(null)
+  useEffect(() => {
+    if (sessionId === '') return
+    let cancelled = false
+    void fetch(`/plugins/dsh-agent-teams/model-policy?session=${encodeURIComponent(sessionId)}`, { credentials: 'same-origin' })
+      .then((response) => response.ok ? response.json() as Promise<unknown> : undefined)
+      .then((data) => {
+        if (cancelled) return
+        const models = (data as { allowedModels?: unknown } | undefined)?.allowedModels
+        setAllowedModels(Array.isArray(models)
+          ? models.filter((candidate): candidate is { provider: string; model: string } => (
+            typeof candidate === 'object' && candidate !== null
+            && typeof (candidate as { provider?: unknown }).provider === 'string'
+            && typeof (candidate as { model?: unknown }).model === 'string'
+          ))
+          : null)
+      })
+      .catch(() => {})
+    return () => { cancelled = true }
+  }, [sessionId])
+  const visibleGroups = allowedModels === null
+    ? state.groups
+    : state.groups
+      .map((group) => ({
+        ...group,
+        models: group.models.filter((candidate) => allowedModels.some((route) => route.provider === group.id && route.model === candidate.id)),
+      }))
+      .filter((group) => group.models.length > 0)
+  const catalogRoutes = visibleGroups.flatMap((group) => group.models.map((candidate) => ({
     key: routeKey(group.id, candidate.id),
     provider: group.id,
     providerName: group.name,
@@ -139,13 +172,14 @@ function StagedModelPicker({
   })))
   const selectedKey = routeKey(provider, model)
   const selected = catalogRoutes.find((candidate) => candidate.key === selectedKey)
-  const efforts = selected?.model.reasoning?.efforts ?? []
+  const allEfforts = selected?.model.reasoning?.efforts ?? []
+  const efforts = filterReasoningEfforts(provider, selected?.model.reasoning)
   const currentMissing = provider !== '' && model !== '' && selected === undefined
   const defaultEffort = selected?.model.reasoning?.defaultEffort
   const effectiveEffort = reasoningEffort === '' || reasoningEffort === 'default'
     ? defaultEffort
     : reasoningEffort
-  const selectedEffort = efforts.find((effort) => effort.id === effectiveEffort)
+  const selectedEffort = allEfforts.find((effort) => effort.id === effectiveEffort)
   const modelLabel = selected?.model.name
     ?? (model === '' ? t('plan.model.choose') : model)
   const effortLabel = selectedEffort?.name
@@ -201,7 +235,7 @@ function StagedModelPicker({
       disabled: true,
     })
   } else {
-    for (const group of state.groups) {
+    for (const group of visibleGroups) {
       modelItems.push({ type: 'label', id: `provider:${group.id}`, text: group.name })
       for (const candidate of group.models) {
         modelItems.push({
@@ -348,10 +382,98 @@ function StagedModelPicker({
   )
 }
 
-function StagedMemberEditor({ team, member, modelDirectory, onPendingChange, t }: {
+function StagedBatchModelBar({ team, modelDirectory, selectedNames, onToggleAll, t }: {
+  readonly team: ActivityTeam
+  readonly modelDirectory: ModelDirectory
+  readonly selectedNames: Readonly<Record<string, boolean>>
+  readonly onToggleAll: (checked: boolean) => void
+  readonly t: AgentTeamsTranslate
+}) {
+  const first = team.members[0]
+  const [selection, setSelection] = useState<PlanModelSelection>({
+    provider: first?.provider ?? '',
+    model: first?.model ?? '',
+    reasoningEffort: first?.reasoningEffort ?? '',
+  })
+  const [applying, setApplying] = useState(false)
+  const [feedback, setFeedback] = useState<PlanFeedback>()
+  useDismissSuccess(feedback, setFeedback)
+
+  const checked = team.members.filter((member) => selectedNames[member.name] !== false)
+  const allChecked = team.members.length > 0 && checked.length === team.members.length
+
+  const applyAll = async (): Promise<void> => {
+    if (applying || checked.length === 0 || selection.provider === '' || selection.model === '') return
+    setApplying(true)
+    setFeedback(undefined)
+    try {
+      for (const member of checked) {
+        await mutatePlan({
+          sessionId: team.captainSessionId,
+          teamId: team.teamId,
+          action: 'update_member',
+          memberName: member.name,
+          role: member.role,
+          provider: selection.provider,
+          model: selection.model,
+          reasoningEffort: selection.reasoningEffort,
+          executionPrompt: member.executionPrompt ?? '',
+        })
+      }
+      requestActivityRefresh()
+      setFeedback({ tone: 'success', message: t('plan.saved') })
+    } catch (error: unknown) {
+      setFeedback({ tone: 'error', message: t('plan.failed', { message: errorMessage(error) }) })
+    } finally {
+      setApplying(false)
+    }
+  }
+
+  return (
+    <div className={`${css.planCard} ${css.planBatchBar}`} data-staged-batch-models>
+      <div className={css.planBatchTop}>
+        <label className={css.planBatchSelectAll}>
+          <input
+            type="checkbox"
+            className={css.planCheckbox}
+            checked={allChecked}
+            onChange={(event) => { onToggleAll(event.target.checked) }}
+          />
+          <span>{t('plan.batch.selectAll', { selected: checked.length, total: team.members.length })}</span>
+        </label>
+        <div className={css.planBatchActions}>
+          <Feedback value={feedback} />
+          <button
+            type="button"
+            className={css.planBatchApply}
+            disabled={applying || checked.length === 0 || selection.provider === '' || selection.model === ''}
+            onClick={() => { void applyAll() }}
+          >
+            {applying ? t('plan.saving') : t('plan.batch.apply', { count: checked.length })}
+          </button>
+        </div>
+      </div>
+      <StagedModelPicker
+        directory={modelDirectory}
+        sessionId={team.captainSessionId}
+        provider={selection.provider}
+        model={selection.model}
+        reasoningEffort={selection.reasoningEffort}
+        busy={applying}
+        onChange={setSelection}
+        t={t}
+      />
+    </div>
+  )
+}
+
+function StagedMemberEditor({ team, member, modelDirectory, selectable, selected, onToggleSelect, onPendingChange, t }: {
   readonly team: ActivityTeam
   readonly member: ActivityMember
   readonly modelDirectory: ModelDirectory
+  readonly selectable: boolean
+  readonly selected: boolean
+  readonly onToggleSelect: (checked: boolean) => void
   readonly onPendingChange: EditorPendingChange
   readonly t: AgentTeamsTranslate
 }) {
@@ -362,14 +484,23 @@ function StagedMemberEditor({ team, member, modelDirectory, onPendingChange, t }
   const [model, setModel] = useState(member.model ?? '')
   const [reasoningEffort, setReasoningEffort] = useState(member.reasoningEffort ?? '')
   const [executionPrompt, setExecutionPrompt] = useState(member.executionPrompt ?? '')
+  const latestFields: StagedMemberDraftFields = {
+    role: member.role,
+    provider: member.provider ?? '',
+    model: member.model ?? '',
+    reasoningEffort: member.reasoningEffort ?? '',
+    executionPrompt: member.executionPrompt ?? '',
+  }
   const remoteSignature = JSON.stringify([
-    member.role,
-    member.provider ?? '',
-    member.model ?? '',
-    member.reasoningEffort ?? '',
-    member.executionPrompt ?? '',
+    latestFields.role,
+    latestFields.provider,
+    latestFields.model,
+    latestFields.reasoningEffort,
+    latestFields.executionPrompt,
   ])
+  const baselineRef = useRef<StagedMemberDraftFields>(latestFields)
   const [savedSignature, setSavedSignature] = useState(remoteSignature)
+  const [conflict, setConflict] = useState(false)
   const [busy, setBusy] = useState(false)
   const [feedback, setFeedback] = useState<PlanFeedback>()
   useDismissSuccess(feedback, setFeedback)
@@ -382,13 +513,52 @@ function StagedMemberEditor({ team, member, modelDirectory, onPendingChange, t }
   }, [busy, dirty, member.name, onPendingChange])
 
   useEffect(() => {
-    setRole(member.role)
-    setProvider(member.provider ?? '')
-    setModel(member.model ?? '')
-    setReasoningEffort(member.reasoningEffort ?? '')
-    setExecutionPrompt(member.executionPrompt ?? '')
+    if (remoteSignature === savedSignature) {
+      baselineRef.current = latestFields
+      setConflict(false)
+      return
+    }
+    if (dirty) {
+      setConflict(true)
+      return
+    }
+    setRole(latestFields.role)
+    setProvider(latestFields.provider)
+    setModel(latestFields.model)
+    setReasoningEffort(latestFields.reasoningEffort)
+    setExecutionPrompt(latestFields.executionPrompt)
+    baselineRef.current = latestFields
     setSavedSignature(remoteSignature)
-  }, [member.role, member.provider, member.model, member.reasoningEffort, member.executionPrompt, remoteSignature])
+    setConflict(false)
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [remoteSignature])
+
+  const acceptLatest = (): void => {
+    setRole(latestFields.role)
+    setProvider(latestFields.provider)
+    setModel(latestFields.model)
+    setReasoningEffort(latestFields.reasoningEffort)
+    setExecutionPrompt(latestFields.executionPrompt)
+    baselineRef.current = latestFields
+    setSavedSignature(remoteSignature)
+    setConflict(false)
+  }
+
+  const reapplyLocalEdits = (): void => {
+    const merged = reapplyStagedMemberDraft(
+      baselineRef.current,
+      { role, provider, model, reasoningEffort, executionPrompt },
+      latestFields,
+    )
+    setRole(merged.role)
+    setProvider(merged.provider)
+    setModel(merged.model)
+    setReasoningEffort(merged.reasoningEffort)
+    setExecutionPrompt(merged.executionPrompt)
+    baselineRef.current = latestFields
+    setSavedSignature(remoteSignature)
+    setConflict(false)
+  }
 
   const markEdited = (): void => { setFeedback(undefined) }
   const persist = async (selection: PlanModelSelection = { provider, model, reasoningEffort }): Promise<void> => {
@@ -430,29 +600,55 @@ function StagedMemberEditor({ team, member, modelDirectory, onPendingChange, t }
   }
 
   const route = `${provider}/${model}`.replace(/^\//u, '')
+  const artUrl = memberArtUrl(member.name, role)
   return (
     <article className={css.planCard} data-plan-member={member.name} data-open={open}>
-      <button
-        type="button"
-        className={css.planCardHeader}
-        aria-expanded={open}
-        aria-controls={bodyId}
-        onClick={() => { setOpen((current) => !current) }}
-      >
-        <span className={css.planCardIdentity}>
-          <strong>{member.name}</strong>
-          <span>{role || t('plan.member.roleFallback')}</span>
-        </span>
-        <span className={css.planCardMeta} title={route}>{route}</span>
-        {dirty && <em className={css.planDirty}>{t('plan.unsaved')}</em>}
-        <DisclosureChevron open={open} />
-      </button>
+      <div className={css.planMemberRow}>
+        {selectable && (
+          <input
+            type="checkbox"
+            className={`${css.planCheckbox} ${css.planMemberCheck}`}
+            data-plan-member-select={member.name}
+            aria-label={member.name}
+            checked={selected}
+            onChange={(event) => { onToggleSelect(event.target.checked) }}
+          />
+        )}
+        <button
+          type="button"
+          className={`${css.planCardHeader} ${css.planMemberHeader}`}
+          aria-expanded={open}
+          aria-controls={bodyId}
+          onClick={() => { setOpen((current) => !current) }}
+        >
+          {artUrl !== null ? (
+            <img className={css.planMemberArt} src={artUrl} alt="" aria-hidden />
+          ) : (
+            <span className={css.planMemberInitial} aria-hidden>{member.name.trim().slice(0, 1).toUpperCase() || '?'}</span>
+          )}
+          <span className={css.planCardIdentity}>
+            <strong>{member.name}</strong>
+            <span>{role || t('plan.member.roleFallback')}</span>
+          </span>
+          <span className={css.planCardMeta} title={route}>{route}</span>
+          {dirty && <em className={css.planDirty}>{t('plan.unsaved')}</em>}
+          <DisclosureChevron open={open} />
+        </button>
+      </div>
       {open && (
         <form id={bodyId} className={css.planCardBody} onSubmit={(event) => { void save(event) }}>
+          {conflict && (
+            <div className={css.planModelNotice} role="alert" data-staged-conflict={member.name}>
+              <span>{t('plan.conflict.banner')}</span>
+              <button type="button" onClick={reapplyLocalEdits}>{t('plan.conflict.reapply')}</button>
+              <button type="button" onClick={acceptLatest}>{t('plan.conflict.discard')}</button>
+            </div>
+          )}
           <fieldset disabled={busy}>
             <label>{t('plan.member.role')}<input name="role" value={role} onChange={(event) => { setRole(event.currentTarget.value); markEdited() }} /></label>
             <StagedModelPicker
               directory={modelDirectory}
+              sessionId={team.captainSessionId}
               provider={provider}
               model={model}
               reasoningEffort={reasoningEffort}
@@ -560,7 +756,7 @@ function StagedTaskEditor({ team, task, onPendingChange, t }: {
     <article className={css.planCard} data-plan-task={task.id} data-open={open}>
       <button
         type="button"
-        className={css.planCardHeader}
+        className={`${css.planCardHeader} ${css.planTaskHeader}`}
         aria-expanded={open}
         aria-controls={bodyId}
         onClick={() => { setOpen((current) => !current) }}
@@ -622,6 +818,9 @@ export function StagingPlanEditor({ team, modelDirectory, onContinuePlanning, on
   const [newTask, setNewTask] = useState('')
   const [busy, setBusy] = useState(false)
   const [discardArmed, setDiscardArmed] = useState(false)
+  const [selectedMemberMap, setSelectedMemberMap] = useState<Record<string, boolean>>(() => (
+    Object.fromEntries(team.members.map((member) => [member.name, true]))
+  ))
   const [pendingEditors, setPendingEditors] = useState<ReadonlySet<string>>(new Set())
   const [feedback, setFeedback] = useState<PlanFeedback>()
   useDismissSuccess(feedback, setFeedback)
@@ -744,6 +943,17 @@ export function StagingPlanEditor({ team, modelDirectory, onContinuePlanning, on
         </button>
         {membersOpen && (
           <div id={membersId} className={css.planList}>
+            {team.members.length > 1 && (
+              <StagedBatchModelBar
+                team={team}
+                modelDirectory={modelDirectory}
+                selectedNames={selectedMemberMap}
+                onToggleAll={(checked) => {
+                  setSelectedMemberMap(Object.fromEntries(team.members.map((member) => [member.name, checked])))
+                }}
+                t={t}
+              />
+            )}
             {team.members.length === 0
               ? <p className={css.planEmpty}>{t('plan.members.empty')}</p>
               : team.members.map((member) => (
@@ -752,6 +962,11 @@ export function StagingPlanEditor({ team, modelDirectory, onContinuePlanning, on
                   team={team}
                   member={member}
                   modelDirectory={modelDirectory}
+                  selectable={team.members.length > 1}
+                  selected={selectedMemberMap[member.name] !== false}
+                  onToggleSelect={(checked) => {
+                    setSelectedMemberMap((prev) => ({ ...prev, [member.name]: checked }))
+                  }}
                   onPendingChange={onPendingChange}
                   t={t}
                 />

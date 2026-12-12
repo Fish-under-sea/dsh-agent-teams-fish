@@ -184,6 +184,8 @@ export interface TeamTask {
   handoffId?: string
   /** Previous activation retained until a handoff drain succeeds (retryable). */
   handoffFromMemberId?: string
+  /** Progress reported by the previous worker, kept separate from this attempt's result. */
+  handoffProgress?: { from: string; attempt: number; to: string; text: string }
   /** A handoff is quiescing the old owner; the scheduler must not dispatch it yet. */
   reassigning?: boolean
   /** Quality-gate kind. Missing values are treated as `work`. */
@@ -276,11 +278,19 @@ export interface TeamMember {
   executionPrompt?: string
   /** Configured second-choice route. */
   fallback?: TeamModelFallback
-  /** Active route after fallback, without changing the primary descriptor route. */
+  /** Active route after fallback or manual switch, without changing the primary descriptor route. */
   activeProvider?: string
   activeModel?: string
+  /** User-chosen reasoning effort for an active manual switch; omitted after automatic fallback. */
+  activeReasoningEffort?: string
+  /** Whether the active route came from automatic error fallback or explicit user switch. */
+  routeSource?: 'fallback' | 'manual'
+  /** Epoch ms when AgentTeams last recorded an explicit model switch for this member. */
+  activeModelSwitchedAt?: number
   /** Whether the fallback route is currently active. */
   fallbackActive?: boolean
+  /** Last observed turn/resume error for this member; cleared on successful wake or completion. */
+  lastError?: string
   /**
    * Owner-declared tool-policy id this member selected (`#59`), absent for a
    * member without a policy (the unchanged default behavior). The Captain
@@ -353,6 +363,43 @@ export interface TeamProfileSnapshot {
   reviewPolicy?: ReviewPolicy
 }
 
+/** Durable runtime-control status for soft pause / model-switch / resume. */
+export type TeamRuntimeControlStatus = 'running' | 'pausing' | 'paused' | 'resuming' | 'partial'
+
+/** Idempotent receipt for an explicit team resume operation. */
+export interface TeamRuntimeResumeState {
+  requestId: string
+  epoch: number
+  createdAt: number
+  eligibleMemberNames: string[]
+  startedMemberNames: string[]
+}
+
+/**
+ * Durable runtime-control plane for a running team.
+ *
+ * Distinct from destructive `halted`: pausing keeps pending/claimed/in_progress
+ * tasks and durable member conversation histories intact so the user can edit
+ * member or captain models/efforts and explicitly resume from the exact open
+ * attempt.
+ */
+export interface TeamRuntimeControl {
+  status: TeamRuntimeControlStatus
+  /** Monotonic optimistic-concurrency revision for CAS mutations. */
+  revision: number
+  /** Monotonic lifecycle epoch bumped on pause, restart adoption, or fresh resume. */
+  epoch: number
+  /** Host process UUID that last owned live execution; mismatch on restart implies paused safety. */
+  ownerId: string
+  updatedAt: number
+  pausedAt?: number
+  error?: string
+  memberErrors?: Record<string, string>
+  /** Members explicitly admitted to run while `status === 'partial'` (e.g. selective direct wake). */
+  activeMemberNames?: string[]
+  resume?: TeamRuntimeResumeState
+}
+
 /** The full durable team record. */
 export interface TeamState {
   /** Original team name. */
@@ -407,6 +454,8 @@ export interface TeamState {
   halted?: boolean
   /** Timestamp of the latest human halt, when present. */
   haltedAt?: number
+  /** Durable soft-pause / model-switch / explicit-resume runtime control state. */
+  runtimeControl?: TeamRuntimeControl
   /** Review-loop policy snapshot copied from the creating profile, when present. */
   reviewPolicy?: ReviewPolicy
   /** Set when an automatic review/repair loop hits its configured ceiling. */

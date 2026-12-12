@@ -9,6 +9,7 @@ import { currentSessionId } from './session-navigation.ts'
 import { getActivityMonitorTargetsSnapshot, getActivitySnapshotsSnapshot, getPublishedActivityRows, startActivityPolling, subscribeActivityMonitorTargets, subscribeActivitySnapshots, updateActivitySnapshots } from './activity-monitor.ts'
 import { createTeamDiscovery, type WorkspaceActivityState } from './workspace-state.ts'
 import { LEAD_ART } from './artwork.ts'
+import theme from './ThemeTokens.module.css'
 import css from './WorkspaceActivity.module.css'
 
 export const TEAM_TAB_KIND = 'agent-teams'
@@ -82,9 +83,11 @@ export type WorkspaceActivityProps = PropsRuntime<'sidebar.right.pane.tab'> & Pr
   state: WorkspaceActivityState
   modelDirectories: ActivityPanelProps['modelDirectories']
   openMember: ActivityPanelProps['openMember']
+  openMemberInSidebar?: ActivityPanelProps['openMember']
+  remote?: unknown
 }
 
-export function WorkspaceActivity({ sessionId, useTabInfo, t, state, modelDirectories, openMember }: WorkspaceActivityProps) {
+export function WorkspaceActivity({ sessionId, useTabInfo, t, state, modelDirectories, openMember, openMemberInSidebar, remote }: WorkspaceActivityProps) {
   const { tab } = useTabInfo()
   const snapshots = useSyncExternalStore(subscribeActivitySnapshots, getActivitySnapshotsSnapshot)
   const local = useSyncExternalStore(state.subscribe, state.getSnapshot)
@@ -111,7 +114,7 @@ export function WorkspaceActivity({ sessionId, useTabInfo, t, state, modelDirect
     requestAnimationFrame(() => document.querySelector<HTMLElement>('[data-composer-card] [contenteditable="true"][role="textbox"], [data-composer-card] textarea')?.focus())
   }
   return (
-    <div className={css.root} data-agent-teams-workspace data-session-id={sessionId}>
+    <div className={`${css.root} ${theme.porcelainScope}`} data-agent-teams-workspace data-session-id={sessionId}>
       <div className={css.content}>
         <header className={css.heading}>
           <img src={LEAD_ART} alt="" aria-hidden />
@@ -129,6 +132,8 @@ export function WorkspaceActivity({ sessionId, useTabInfo, t, state, modelDirect
         </section> : <>
           <TeamSection key={`${sessionId}:${selected.teamId}`} team={selected} workspace historic={history}
             modelDirectory={selected.phase === 'staged' ? modelDirectories.directoryFor(sessionId) : undefined}
+            remote={remote}
+            onOpenSidePane={openMemberInSidebar}
             onContinuePlanning={backToChat} onDiscarded={backToChat} onNavigate={openMember} t={t} />
         </>}
       </div>

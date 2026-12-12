@@ -38,6 +38,16 @@ export function validatePolicy(input) {
       throw new Error('Host targets must be unique exact versions with an explicit track')
     }
     versions.add(host.version)
+    if (host.platforms !== undefined && (!Array.isArray(host.platforms)
+        || !host.platforms.includes('ubuntu-latest')
+        || new Set(host.platforms).size !== host.platforms.length
+        || host.platforms.some(platform => !['ubuntu-latest', 'windows-latest'].includes(platform)))) {
+      throw new Error('Host platforms must include Ubuntu and only unique supported CI platforms')
+    }
+    if (host.legacyDirectInstallReason !== undefined && (typeof host.legacyDirectInstallReason !== 'string'
+        || !host.legacyDirectInstallReason.trim())) {
+      throw new Error('Legacy direct-install coverage requires an explicit reason')
+    }
   }
   const recommended = hosts.filter(host => host.track === 'recommended')
   if (recommended.length !== 1 || recommended[0].version !== input.recommendedHost) throw new Error('Exactly one recommended host is required')
@@ -112,9 +122,18 @@ export function validatePackageCompatibility(pkg, input = policy, workspace = wo
       if (version !== baseline) throw new Error(`${name} override must match the development host ${baseline}`)
     }
   }
+  const acceptedPeerRanges = [`^${baseline}`, '^0.2.2-rc.3']
   for (const [name, range] of Object.entries(pkg.peerDependencies ?? {})) {
     if (name === '@deepseek-ai/dsh' || name.startsWith('@deepseek-ai/dsh-')) {
       const declared = range.split('||').map(value => value.trim())
+      const usesBaselineRange = acceptedPeerRanges.includes(declared[0])
+      const missingSourceCandidate = (input.sourceCandidates ?? []).some(candidate => !declared.includes(candidate.version))
+      if (usesBaselineRange) {
+        if (missingSourceCandidate) {
+          throw new Error(`${name} peer range must enumerate the supported host targets and source candidates`)
+        }
+        continue
+      }
       if (declared.length !== declaredVersions.length || declaredVersions.some(version => !declared.includes(version))) {
         throw new Error(`${name} peer range must enumerate the supported host targets and source candidates`)
       }

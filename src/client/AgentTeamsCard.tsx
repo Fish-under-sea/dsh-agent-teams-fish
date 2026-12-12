@@ -20,6 +20,8 @@ import {
 } from './activity-monitor.ts'
 import type { AgentTeamsCardData } from './agent-teams-card-definition.ts'
 import { leadArtUrl, resolveMemberArtwork, vendorSlug } from './artwork.ts'
+import { effectiveControlStatus } from './team-running.ts'
+import theme from './ThemeTokens.module.css'
 import css from './AgentTeamsCard.module.css'
 
 /** Member avatar with broken-image fallback to the initial-letter badge. */
@@ -96,8 +98,8 @@ export function AgentTeamsSummary({ data, openMember, sessionId, t }: AgentTeams
   const resolved = useMemo<AgentTeamsCardData>(() => ({
     ...data,
     captainSessionId: snapshot?.captainSessionId ?? owner,
-    captainProvider: snapshot?.captainProvider ?? data.captainProvider,
-    captainModel: snapshot?.captainModel ?? data.captainModel,
+    captainProvider: snapshot?.captainModel?.provider ?? data.captainProvider,
+    captainModel: snapshot?.captainModel?.model ?? data.captainModel,
     teamName: snapshot?.name ?? data.teamName,
     members: snapshot?.members.map((member) => ({
       id: member.id,
@@ -107,12 +109,42 @@ export function AgentTeamsSummary({ data, openMember, sessionId, t }: AgentTeams
       model: member.model,
     })) ?? data.members,
   }), [data, owner, snapshot])
+  const liveTone = snapshot === undefined
+    ? undefined
+    : snapshot.phase === 'staged'
+      ? 'staged'
+      : snapshot.halted === true
+        ? 'halted'
+        : effectiveControlStatus(snapshot) === 'paused' || effectiveControlStatus(snapshot) === 'pausing'
+          ? 'paused'
+          : effectiveControlStatus(snapshot) === 'partial'
+            ? 'partial'
+            : 'running'
+  const liveProgress = snapshot !== undefined && snapshot.tasks.length > 0
+    ? `${snapshot.tasks.filter((task) => task.status === 'completed').length}/${snapshot.tasks.length}`
+    : null
   return (
-    <section className={css.root} data-agent-teams-card data-team-id={resolved.teamId}>
+    <section className={`${css.root} ${theme.porcelainScope}`} data-agent-teams-card data-team-id={resolved.teamId}>
       <header className={css.head}>
         <img className={css.leadAvatar} src={leadArtUrl(vendorSlug({ provider: resolved.captainProvider, model: resolved.captainModel }))} alt="" aria-hidden />
         <span className={css.teamName} title={resolved.teamName}>{resolved.teamName}</span>
-        <span className={css.memberCount}>{t('card.memberCount', { count: resolved.members.length })}</span>
+        {liveTone !== undefined && (
+          <span className={css.statusPill} data-tone={liveTone}>
+            {t(liveTone === 'staged'
+              ? 'dock.staged'
+              : liveTone === 'paused'
+                ? 'dock.paused'
+                : liveTone === 'halted'
+                  ? 'dock.halted'
+                  : liveTone === 'partial'
+                    ? 'dock.partial'
+                    : 'dock.running')}
+          </span>
+        )}
+        <span className={css.memberCount}>
+          {t('card.memberCount', { count: resolved.members.length })}
+          {liveProgress !== null ? ` · ${liveProgress}` : ''}
+        </span>
         <button
           type="button"
           className={css.panelButton}

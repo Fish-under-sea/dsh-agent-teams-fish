@@ -81,6 +81,7 @@ async function fixture(t, { captainStatus = 'idle', fallback, captainOffline = f
   const rootListeners = new Map()
   const disposers = []
   const ctx = {
+    fiber: { uid: 1 },
     logger: { debug() {}, warn(message) { warnings.push(message) } },
     agents: { list: () => [], get(id) { return id === child.id ? child : id === captain.id && !captainOffline ? captain : undefined } },
     on(name, listener) { rootListeners.set(name, listener); return () => rootListeners.delete(name) },
@@ -127,8 +128,9 @@ async function fixture(t, { captainStatus = 'idle', fallback, captainOffline = f
   let retryState = {}
   const retryDisposers = []
   installRetry({
+    fiber: { uid: 1 },
     logger: ctx.logger,
-    sessionProjections: { register(value) { projection = value }, stateOf() { return retryState } },
+    sessionProjections: { register(value) { projection = value; return { stateOf: () => retryState } }, stateOf() { return retryState } },
     on(_name, listener) { retryHandler = listener; return () => {} },
     effect(setup) { retryDisposers.push(setup()) },
   })
@@ -449,3 +451,20 @@ for (const [label, update] of [
     assert.equal((await h.mailbox()).length, 0)
   })
 }
+
+await test('a removed member whose turn dies with agent/error still records a settled captain note without mutating state', async t => {
+  const h = await fixture(t)
+  const team = await h.state()
+  team.members[0].status = 'removed'
+  team.tasks[0].status = 'completed'
+  team.tasks[0].output = 'already landed'
+  await writeTeam(h.stateRoot, team)
+  h.terminal()
+  await eventually(async () => (await h.mailbox()).length === 1 && h.steers.length === 1)
+  const after = await h.state()
+  assert.equal(after.members[0].status, 'removed')
+  assert.equal(after.tasks[0].status, 'completed')
+  assert.equal(after.tasks[0].output, 'already landed')
+  assert.equal(h.deliveries.length, 0)
+  assert.match((await h.mailbox())[0].content, /No open attempt was owned; no task state was changed/)
+})

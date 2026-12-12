@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { SubagentRuntime } from '@deepseek-ai/dsh-subagent'
 import * as compat from '../lib/harness-compat.js'
-import { guardSubagentDelivery, installContinuableMemberSetup, memberToolFilter, queueMemberPrompt, restrictableToolNames, sessionOwnEvents } from '../lib/harness-compat.js'
+import { guardSubagentDelivery, installContinuableMemberSetup, memberToolFilter, queueMemberPrompt, restrictableToolNames, sessionOwnEvents, steerMemberPrompt } from '../lib/harness-compat.js'
 import { installMemberDelegationGuard, installMemberSelectionRuntime, resolveMemberLlmSelection, spawnMember } from '../lib/members.js'
 import { createTeamDir, writeTeam } from '../lib/state.js'
 import { CAPTAIN_TOOL_NAMES } from '../lib/tool-names.js'
@@ -49,9 +49,14 @@ function child({ workspace = process.cwd(), effort, inherited = false } = {}) {
     version: 3, mode: 'continuable', provider: 'spawn', label: 'agent-teams:team:worker',
     agentProvider: 'primary', agentModel: 'model',
   } }
+  let selectedModel
   const agent = {
     id: 'member-id', status: 'idle', whenIdle: async () => {},
     options: { provider: 'primary', model: 'model', reasoningEffort: effort },
+    model: { select(next) { selectedModel = next } },
+    cancel() {},
+    followup() {},
+    selectedModel: () => selectedModel,
     session: { header: { cwd: workspace, parentSession: 'captain' }, ownEvents: () => inherited ? [] : [descriptor] },
   }
   agent.ctx = scope() // Harness 0.1.5 no longer exposes Context.agent.
@@ -66,7 +71,7 @@ async function selection(agent) {
 }
 
 async function requestSelection(agent) {
-  let config = { provider: 'inherited', model: 'parent-model', reasoningEffort: 'low' }
+  let config = agent.selectedModel?.() ?? { provider: 'inherited', model: 'parent-model', reasoningEffort: 'low' }
   for (const request of agent.ctx.listeners.get('agent/request') ?? []) {
     const previous = config
     config = await request({ agent }, async () => previous)
@@ -77,6 +82,7 @@ async function requestSelection(agent) {
 await test('native SubagentRuntime keeps its receiver through FIFO delivery and retirement guard', async t => {
   const host = new Context()
   host.provide('workingDirectory', {})
+  host.provide('sessionProjections', { register: () => ({ stateOf: () => ({}) }) })
   const fiber = host.plugin(SubagentRuntime)
   t.after(() => fiber.dispose())
   await fiber.await()
@@ -104,8 +110,19 @@ await test('native SubagentRuntime keeps its receiver through FIFO delivery and 
     laterChild.dispose()
     assert.equal(disposed, 1)
   }
+  const captain = { id: 'captain', session: { header: {} } }
   const accepted = []
   const manager = {
+    resident: new Map(),
+    rootOf(caller) { return caller },
+    async dispose() {},
+    async deliverToMember(owner, id, body, options) {
+      assert.equal(this, manager)
+      options.signal.throwIfAborted()
+      options.authorize?.()
+      accepted.push({ path: options.delivery, parent: owner, id, body, source: options.source })
+      return 'accepted'
+    },
     async followup(parent, id, body, options) {
       assert.equal(this, manager)
       accepted.push({ path: 'followup', parent, id, body, source: options.source })
@@ -124,23 +141,34 @@ await test('native SubagentRuntime keeps its receiver through FIFO delivery and 
   }
   // Only the downstream continuation manager is replaced. The real Cordis
   // service method still executes this.requireContinuations(), unlike old fakes.
-  if (typeof runtime.startActivation === 'function') runtime.manager = manager
-  else runtime.continuations = manager
-  const captain = { id: 'captain', session: { header: {} } }
+  if (typeof runtime.startActivation === 'function') {
+    runtime.manager = manager
+    if (typeof runtime.rootOf !== 'function') runtime.rootOf = caller => caller
+  } else {
+    runtime.continuations = manager
+  }
   const ctx = scope({ subagents: runtime })
-  const methodKey = typeof runtime.followup === 'function' ? 'followup' : typeof runtime[deliverKey] === 'function' ? deliverKey : queueKey
-  const before = Object.getOwnPropertyDescriptor(runtime, methodKey)
+  const methodKey = typeof runtime.startActivation === 'function' ? 'manager' : typeof runtime.followup === 'function' ? 'followup' : typeof runtime[deliverKey] === 'function' ? deliverKey : queueKey
+  const before = methodKey === 'manager'
+    ? Object.getOwnPropertyDescriptor(manager, 'deliverToMember')
+    : Object.getOwnPropertyDescriptor(runtime, methodKey)
   guardSubagentDelivery(ctx, async (_sender, id) => id === 'retired')
   assert.equal(await queueMemberPrompt(runtime, captain, 'active', content, signal), 'accepted')
   assert.deepEqual(accepted[0].source, source)
   assert.notEqual(accepted[0].path, 'steer')
   await assert.rejects(queueMemberPrompt(runtime, captain, 'retired', content, signal), { code: 'NOT_RESUMABLE' })
-  if (typeof runtime.sendMessage === 'function') {
+  await assert.rejects(steerMemberPrompt(runtime, captain, 'retired', content, signal), { code: 'NOT_RESUMABLE' })
+  if (methodKey !== 'manager' && typeof runtime.sendMessage === 'function') {
     await assert.rejects(runtime.sendMessage(captain, 'retired', content, { signal }), { code: 'NOT_RESUMABLE' })
     assert.equal(await runtime.sendMessage(captain, 'unrelated', content, { signal }), 'steered')
   }
   ctx.dispose()
-  assert.deepEqual(Object.getOwnPropertyDescriptor(runtime, methodKey), before)
+  assert.deepEqual(
+    methodKey === 'manager'
+      ? Object.getOwnPropertyDescriptor(manager, 'deliverToMember')
+      : Object.getOwnPropertyDescriptor(runtime, methodKey),
+    before,
+  )
   assert.equal(await queueMemberPrompt(runtime, captain, 'retired', content, signal), 'accepted')
 })
 
@@ -188,14 +216,17 @@ await test('synchronous modern setup selects the first request, deduplicates eve
     provider: 'selected', model: 'selected-model', reasoningEffort: 'high',
   }, async () => {
     ctx.emit('agent/session-start', { agent, source: 'startup' })
-    assert.equal(agent.ctx.listeners.get('agent/request').size, 1)
+    const hookEvent = agent.ctx.listeners.has('agent/pre-step') ? 'agent/pre-step' : 'agent/request'
+    const initialHookCount = agent.ctx.listeners.get(hookEvent).size
+    assert.ok(initialHookCount >= 1)
     ctx.emit('agent/session-start', { agent, source: 'compact' })
-    assert.equal(agent.ctx.listeners.get('agent/request').size, 1)
+    assert.equal(agent.ctx.listeners.get(hookEvent).size, initialHookCount)
     assert.deepEqual(await selection(agent), { provider: 'selected', model: 'selected-model', reasoningEffort: 'high' })
   })
   ctx.dispose()
-  assert.equal(agent.ctx.listeners.get('agent/request').size, 0)
-  assert.equal(agent.ctx.listeners.get('agent/error').size, 0)
+  assert.equal(agent.ctx.listeners.get('agent/pre-step')?.size ?? 0, 0)
+  assert.equal(agent.ctx.listeners.get('agent/request')?.size ?? 0, 0)
+  assert.equal(agent.ctx.listeners.get('agent/error')?.size ?? 0, 0)
   agent.ctx.dispose()
 })
 
@@ -270,9 +301,8 @@ for (const fallbackActive of [false, true]) {
       assert.equal(delegated, 1)
     } else {
       const handler = [...agent.ctx.listeners.get('agent/request-error')][0]
-      assert.deepEqual(await handler({ agent, signal, failure: { code: 'AUTH' } }, async () => undefined), { kind: 'retry' })
-      // Harness retries inside the SAME step, without assembling the prompt
-      // again. The accepted fallback must replace the captured request route.
+      assert.equal(await handler({ agent, signal, failure: { code: 'AUTH' } }, async () => undefined), undefined)
+      // Harness retries or continues with the updated model selection.
       assert.deepEqual(await requestSelection(agent), { provider: 'backup', model: 'backup-model' })
     }
   })

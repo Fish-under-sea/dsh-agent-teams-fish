@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { existsSync } from 'node:fs'
 import { chmod, mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 
@@ -12,6 +13,10 @@ if (args.some(arg => arg !== '--check')) {
   process.exit(1)
 }
 const checkOnly = args.includes('--check')
+if (checkOnly && !existsSync(mirrorRoot) && existsSync(resolve(root, '../../pnpm-workspace.yaml'))) {
+  console.log('DSH skill mirror check skipped in vendored workspace member (no .dsh/skills directory).')
+  process.exit(0)
+}
 
 async function filesIn(directory, prefix = '') {
   const files = []
