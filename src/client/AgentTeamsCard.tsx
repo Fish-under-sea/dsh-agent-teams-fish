@@ -36,7 +36,7 @@ function MemberAvatar({
   if (failed) {
     return <span className={css.memberInitial}>{name.trim().slice(0, 1).toUpperCase() || '?'}</span>
   }
-  return <img className={css.memberArt} src={art} alt="" aria-hidden onError={() => { setFailed(true) }} />
+  return <img className={css.memberArt} width="24" height="24" src={art} alt="" aria-hidden onError={() => { setFailed(true) }} />
 }
 
 /** Window event name the floater listens for to open itself. */
@@ -126,7 +126,7 @@ export function AgentTeamsSummary({ data, openMember, sessionId, t }: AgentTeams
   return (
     <section className={`${css.root} ${theme.porcelainScope}`} data-agent-teams-card data-team-id={resolved.teamId}>
       <header className={css.head}>
-        <img className={css.leadAvatar} src={leadArtUrl(vendorSlug({ provider: resolved.captainProvider, model: resolved.captainModel }))} alt="" aria-hidden />
+        <img className={css.leadAvatar} width="30" height="30" src={leadArtUrl(vendorSlug({ provider: resolved.captainProvider, model: resolved.captainModel }))} alt="" aria-hidden />
         <span className={css.teamName} title={resolved.teamName}>{resolved.teamName}</span>
         {liveTone !== undefined && (
           <span className={css.statusPill} data-tone={liveTone}>

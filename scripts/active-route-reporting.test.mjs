@@ -22,13 +22,14 @@ const requireTools = createRequire(import.meta.resolve('@deepseek-ai/dsh-tools')
 const { createScope } = await import(pathToFileURL(requireTools.resolve('@deepseek-ai/dsh-scope')).href)
 const requireDsh = createRequire(import.meta.resolve('@deepseek-ai/dsh/package.json'))
 const requireBase = createRequire(requireDsh.resolve('@deepseek-ai/dsh-base/package.json'))
-const nativeExecutor = await import(pathToFileURL(requireBase.resolve('@deepseek-ai/dsh-tool-executor-native')).href)
+const nativeExecutor = await import(pathToFileURL(requireBase.resolve('@deepseek-ai/dsh-tool-registry-native')).href)
 
 const noop = () => {}
 
 async function mountFixture() {
   const workspace = await mkdtemp(join(tmpdir(), 'agentteams-active-route-'))
   const host = new Context()
+  host.provide('sessionProjections', { register: () => ({ stateOf: () => ({}) }) })
   const prompt = host.plugin(SystemPrompt, { includeHarnessIdentity: false })
   await prompt.await()
   const runtime = host.plugin(ToolRuntime)

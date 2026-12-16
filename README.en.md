@@ -14,7 +14,7 @@
   <img alt="Node" src="https://img.shields.io/badge/Node-%3E%3D24.9-339933?style=flat-square">
 </p>
 
-<p><b>3.1.0 · Upstream v0.1.33 synced · Durable multi-agent teams plugin for DeepSeek Harness with Fish vendor artwork.</b></p>
+<p><b>4.0.0 · Upstream v0.1.34 synced · Durable multi-agent teams plugin for DeepSeek Harness with Fish vendor artwork.</b></p>
 
 </div>
 
@@ -34,16 +34,16 @@
 
 ```sh
 # Bundle install (recommended, includes every member)
-dsh plugin --profile <profile> add @fish-under-sea/dsh-fish@3.1.0
+dsh plugin --profile <profile> add @fish-under-sea/dsh-fish@4.0.0
 
 # Or install this member alone
-dsh plugin --profile <profile> add @fish-under-sea/dsh-agent-teams-fish@3.1.0
+dsh plugin --profile <profile> add @fish-under-sea/dsh-agent-teams-fish@4.0.0
 ```
 
 The bundle already includes this member; do not mount twice. Restart DSH after installation (use the desktop plugin manager when no CLI is available).
 
-- **Node.js**: `>=24.9`
-- **Recommended Host**: `0.2.2-rc.5` (compatible with `>=0.2.2-rc.3 <0.3.0-0`, rejecting next-major prereleases such as `0.3.0-alpha.1`; older targets such as `0.2.2-rc.3` and `0.2.2-rc.4` remain supported)
+- **Node.js**: `^24.22.3 || >=26.13.1`
+- **Recommended Host**: `0.3.0-rc.2` (compatible with `>=0.3.0-rc.2 <0.4.0-0`, rejecting next-major prereleases such as `0.4.0-alpha.1`; older targets such as `0.2.2-rc.5` and `0.3.0-rc.1` remain supported)
 - **Support Authority**: [compatibility.json](compatibility.json) is the exact compatibility source of truth; desktop and core versions are distinct.
 
 ## 📖 Migration & Configuration
@@ -67,9 +67,9 @@ The `dsh-agent-teams-doctor` CLI inspects manifests and dependency closure only;
 
 ## 🤝 Attribution, Release Notes & License
 
-Based on [NanmiCoder/dsh-agent-teams](https://github.com/NanmiCoder/dsh-agent-teams) (original author Relakkes / 程序员阿江, MIT). Upstream READMEs, NOTICE and release history are preserved. The source baseline is synced to upstream tag **v0.1.33**, versioned alongside the `dsh-fish` bundle.
+Based on [NanmiCoder/dsh-agent-teams](https://github.com/NanmiCoder/dsh-agent-teams) (original author Relakkes / 程序员阿江, MIT). Upstream READMEs, NOTICE and release history are preserved. The source baseline is synced to upstream tag **v0.1.34**, versioned alongside the `dsh-fish` bundle.
 
-- [3.1.0](release-notes/v3.1.0.md)
+- [4.0.0](release-notes/v4.0.0.md)
 - [2.0.0](release-notes/v2.0.0.md)
 - [1.1.0](release-notes/v1.1.0.md)
 - [1.0.2](release-notes/v1.0.2.md)

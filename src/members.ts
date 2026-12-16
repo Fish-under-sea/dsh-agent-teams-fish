@@ -24,7 +24,7 @@ import {
   agentTeamsSource, assertMemberModelSelection, availableSubagentProviders, flushAgentSession,
   installMemberModelSelection, isMaintenanceActivation, memberModelSelectionPolicy,
   observedSessionFormatVersion, outputLimitTurn, selectSubagentModel, type SessionFormatBearer,
-  guardSubagentCreation, startMember, usesManagedActivations, guardSubagentDelivery,
+  guardSubagentCreation, startMember, supportsContinuableMembers, usesManagedActivations, guardSubagentDelivery,
   installContinuableMemberSetup, memberToolFilter, queueMemberPrompt, restrictableToolNames,
   startMemberWithLenientFilter, steerMemberPrompt, findOwnSessionEvent, hostDelegationBudget,
   hostDelegationDepth, isHostDepthRefusal, explainDelegationRefusal,
@@ -1247,7 +1247,7 @@ export async function spawnMember(
       + 'check that the subagent provider row (e.g. subagent-spawn) is mounted in the composition',
     )
   }
-  if (provider.prepareContinuable === undefined) {
+  if (!supportsContinuableMembers(provider)) {
     throw new Error(`agent-teams: provider "${config.provider}" does not support continuable members`)
   }
   const legacyCapabilities = provider.capabilities as unknown as { persona?: boolean; toolFilter?: boolean }

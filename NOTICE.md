@@ -13,7 +13,7 @@
 | 原仓库 | <https://github.com/NanmiCoder/dsh-agent-teams> |
 | npm 包名 | `@nanmicoder/dsh-agent-teams` |
 | 许可证 | **MIT** |
-| 本版基线 | 上游 tag **v0.1.33**（前序基线 `v0.1.29` / `v0.1.31`） |
+| 本版基线 | 上游 tag **v0.1.34**（前序基线 `v0.1.29` / `v0.1.31` / `v0.1.33`） |
 
 ## 本版（dsh-agent-teams-fish）做了什么
 
@@ -58,3 +58,8 @@
 
 - 合入上游 `v0.1.32`–`v0.1.33` 新增的跨工作区全局控制台（`TeamConsole`）、运行态控制面（`runtime-control` / `RuntimeControls`）、成员详情与原生 DSH `telemetry` 投影（`MemberInspector` / `telemetry.ts`）、双模型 Web 路由鉴权及 Porcelain Mist Glass 样式体系。
 - 保留全部 Fish 定制层（18 厂商美术、`artworkDir`、高清预览与队长路由跟随、「启用AgentTeam」开关接管、`subagentModelSelectionPolicy` 校验），并与专属仓库 [Fish-under-sea/dsh-agent-teams-fish](https://github.com/Fish-under-sea/dsh-agent-teams-fish) 保持同步。
+
+## 4.0.0：追平上游 v0.1.34 与适配 DSH 0.3.0-rc.2
+
+- 追平上游 `v0.1.34`：`tsdown.config.ts` 改用 `meta().stylesheets` 交付隔离样式（保留旧宿主 `installLegacyStyles` 降级），以 `TeamSessionPanel` 替代左侧「团队」入口与输入区按钮，为头像与进度环补充显式尺寸，修复新版 `spawn`/`fork` 成员启动。
+- 适配 `0.3.0-rc.2` 工具与槽位契约：通过 `@deepseek-ai/dsh-tools/pipeline` 的 `AgentToolRegistry` + `ctx.tools.include()` 实现「启用AgentTeam」按会话动态显隐，`registerTool` 同时声明 `environment` 与 `host: 'independent'`，复用官方 `ModelMenuOptions` 类型。

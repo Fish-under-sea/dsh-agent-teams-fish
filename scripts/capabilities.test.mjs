@@ -16,11 +16,12 @@ import { registerAgentTeamsTools } from '../lib/tools.js'
 import { createTeamDir, archiveTeamDir, recordRetiredMemberIds } from '../lib/state.js'
 
 const requireTools = createRequire(import.meta.resolve('@deepseek-ai/dsh-tools'))
+const { ToolStep } = await import(pathToFileURL(requireTools.resolve('@deepseek-ai/dsh-tools/pipeline')).href)
 const requireDsh = createRequire(import.meta.resolve('@deepseek-ai/dsh/package.json'))
 const requireBase = createRequire(requireDsh.resolve('@deepseek-ai/dsh-base/package.json'))
 const { ToolResultPruner } = await import(pathToFileURL(requireBase.resolve('@deepseek-ai/dsh-compaction-tool-result-pruner')).href)
-const nativeExecutor = await import(pathToFileURL(requireBase.resolve('@deepseek-ai/dsh-tool-executor-native')).href)
-const ptcExecutor = await import(pathToFileURL(requireBase.resolve('@deepseek-ai/dsh-tool-executor-ptc')).href)
+const nativeExecutor = await import(pathToFileURL(requireBase.resolve('@deepseek-ai/dsh-tool-registry-native')).href)
+const ptcExecutor = await import(pathToFileURL(requireBase.resolve('@deepseek-ai/dsh-tool-registry-ptc')).href)
 async function mountCodeRuntime(host, workspace) {
   const fibers = []
   const load = async (name, config) => {
@@ -56,6 +57,7 @@ test('stable tool presentation uses real scoped registry and prompt assembly', a
   const workspace = await mkdtemp(join(tmpdir(), 'agent-teams-capabilities-'))
   const stateRoot = join(workspace, '.agent-teams')
   const host = new Context()
+  host.provide('sessionProjections', { register: () => ({ stateOf: () => null }) })
   const prompt = host.plugin(SystemPrompt, { includeHarnessIdentity: false })
   await prompt.await()
   const tools = host.plugin(ToolRuntime)
@@ -77,6 +79,10 @@ test('stable tool presentation uses real scoped registry and prompt assembly', a
       async startContinuable() { assert.fail('能力展示测试不应创建成员会话') },
     },
   }, { stateDir: '.agent-teams', memberProvider: 'spawn', memberMaxDepth: 1, maxMembers: 8, profiles: {} })
+  for (const tool of definitions) {
+    assert.equal(tool.host, 'independent', tool.name)
+    assert.equal(tool.environment, 'independent', tool.name)
+  }
   const business = host.plugin({ inject: ['tools'], apply(ctx) {
     owned = ctx
     for (const definition of definitions) ctx.tools.register(definition)
@@ -214,12 +220,19 @@ test('stable tool presentation uses real scoped registry and prompt assembly', a
       const ptcFiber = ptcAgent.ctx.plugin(ptcExecutor)
       await ptcFiber.await()
       try {
-        const assembly = await assemble(ptcAgent)
+        const toolStep = ToolStep.capture(host.tools, ptcAgent)
+        const assembly = await host.systemPrompt.assemble({ agent: ptcAgent, scope: ptcAgent, toolStep })
         const sdk = assembly.sections.find(section => section.name === 'tools:sdk').text
         assert.doesNotMatch(sdk, /agent_teams_open/)
         for (const name of TEAM_TOOL_NAMES) assert.ok(sdk.includes(name), name)
         const before = await header(ptcAgent)
-        const result = await dispatchTool(ptcAgent, 'run_code', { code: 'return await tools.agent_teams_status({});', description: 'Read current team state' })
+        const batch = await host.tools.execute({
+          calls: [{ id: 'run_code-sdk-test', name: 'run_code', arguments: { code: 'await tools.agent_teams_status({});', description: 'Read current team state' } }],
+          agent: ptcAgent,
+          toolStep,
+          signal: new AbortController().signal,
+        })
+        const result = batch.results[0].result
         assert.equal(result.isError, false, JSON.stringify(result))
         assert.equal(await header(ptcAgent), before)
       } finally { await ptcFiber.dispose() }
@@ -230,7 +243,14 @@ test('stable tool presentation uses real scoped registry and prompt assembly', a
       await ptcFiber.await()
       try {
         const before = await header(ptcAgent)
-        const result = await dispatchTool(ptcAgent, 'run_code', { code: 'await tools.agent_teams_status({}); return "STATUS_OUTPUT_DISCARDED";', description: 'Inspect current team without returning the result' })
+        const toolStep = ToolStep.capture(host.tools, ptcAgent)
+        const batch = await host.tools.execute({
+          calls: [{ id: 'run_code-discard-test', name: 'run_code', arguments: { code: 'await tools.agent_teams_status({});\ninspect("STATUS_OUTPUT_DISCARDED");', description: 'Inspect current team without returning the result' } }],
+          agent: ptcAgent,
+          toolStep,
+          signal: new AbortController().signal,
+        })
+        const result = batch.results[0].result
         assert.equal(result.isError, false, JSON.stringify(result))
         assert.match(JSON.stringify(result.content), /STATUS_OUTPUT_DISCARDED/)
         assert.doesNotMatch(JSON.stringify(result.content), /attempt_id|captain protocol/)

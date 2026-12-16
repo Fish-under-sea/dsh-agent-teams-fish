@@ -33,13 +33,13 @@ Requires DeepSeek Harness `>= 0.1.2-alpha.2` (recommended: **`0.2.2-rc.5`**). Se
 Open **Plugins → Add plugin**, enter the pinned npm spec below (**recommended** — enables DSH's built-in **check for updates & one-click online upgrade** in Plugins), click **Enable now**, and restart if prompted:
 
 ```text
-@nanmicoder/dsh-agent-teams@0.1.33
+@nanmicoder/dsh-agent-teams@0.1.34
 ```
 
-Already installed from npm? Click **Refresh** in **Plugins** and select **0.1.33** to upgrade in place.
+Already installed from npm? Click **Refresh** in **Plugins** and select **0.1.34** to upgrade in place.
 
 > [!IMPORTANT]
-> - Always include the exact version (`@0.1.33`) on a fresh npm install: Desktop's pnpm 11 enforces a 24-hour release-age policy, so unpinned names resolve to the previous release on day one. Desktop manages its bundled Harness independently of the global CLI.
+> - Always include the exact version (`@0.1.34`) on a fresh npm install: Desktop's pnpm 11 enforces a 24-hour release-age policy, so unpinned names resolve to the previous release on day one. Desktop manages its bundled Harness independently of the global CLI.
 > - To try the latest Git commit directly (or if npm is unreachable), you can paste `https://github.com/NanmiCoder/dsh-agent-teams` instead — note that unpinned Git installs do **not** get DSH's built-in online update button (if you previously installed via GitHub URL, uninstall and reinstall with the pinned npm spec above to enable future one-click updates).
 
 ### CLI / Web
@@ -49,7 +49,7 @@ Already installed from npm? Click **Refresh** in **Plugins** and select **0.1.33
 npm install --global @deepseek-ai/dsh@0.2.2-rc.5
 
 # 2. Add AgentTeams to your profile (replace `web` with your active profile)
-dsh plugin --profile web add --save-exact @nanmicoder/dsh-agent-teams@0.1.33
+dsh plugin --profile web add --save-exact @nanmicoder/dsh-agent-teams@0.1.34
 # Or install directly from GitHub:
 # dsh plugin --profile web add github:NanmiCoder/dsh-agent-teams
 ```
@@ -66,10 +66,10 @@ Start a team with `/agent-teams` (or plain natural language like *"Use AgentTeam
 
 1. **Review the draft** — by default, the captain stages the roster and task DAG and pauses without spawning sub-agents.
 2. **Approve & Run** — edit member models or tasks in the panel (or return to chat to revise), then click **Approve & Run** (or confirm in CLI) to start scheduling.
-3. **Track live** — click **View team** in the chat header or reply card to open the native **Team collaboration** tab; closing it does not stop the team, and finished teams remain archived.
+3. **Track live** — click **View team** in the chat header or reply card to open **Team collaboration** on the right. Select **Team console** at the top of the panel to browse other workspaces and archived teams. Closing the tab keeps the team running.
 
 <p align="center">
-  <img src="./assets/readme/showcase.png" width="100%" alt="Real AgentTeams workflow: chat team card, pre-run plan approval, and native Team collaboration workspace with task dependency graph">
+  <img src="./assets/readme/showcase.png" width="100%" alt="AgentTeams Porcelain Mist Glass UI showcase: chat card, pre-run plan approval, live Team collaboration workspace with Hero KPI & blueprint DAG, Deep Frost Slate dark mode, and mid-flight model switching">
 </p>
 
 ## Configuration

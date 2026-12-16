@@ -38,7 +38,7 @@ const requireTools = createRequire(import.meta.resolve('@deepseek-ai/dsh-tools')
 const { createScope } = await import(pathToFileURL(requireTools.resolve('@deepseek-ai/dsh-scope')).href)
 const requireDsh = createRequire(import.meta.resolve('@deepseek-ai/dsh/package.json'))
 const requireBase = createRequire(requireDsh.resolve('@deepseek-ai/dsh-base/package.json'))
-const nativeExecutor = await import(pathToFileURL(requireBase.resolve('@deepseek-ai/dsh-tool-executor-native')).href)
+const nativeExecutor = await import(pathToFileURL(requireBase.resolve('@deepseek-ai/dsh-tool-registry-native')).href)
 
 const PROFILE = 'issue-234-team'
 const PROFILES = {
@@ -66,6 +66,7 @@ const REAL_PLAN = {
 async function mount() {
   const workspace = await mkdtemp(join(tmpdir(), 'agentteams-234-'))
   const host = new Context()
+  host.provide('sessionProjections', { register: () => ({ stateOf: () => ({}) }) })
   const prompt = host.plugin(SystemPrompt, { includeHarnessIdentity: false })
   await prompt.await()
   const runtime = host.plugin(ToolRuntime)

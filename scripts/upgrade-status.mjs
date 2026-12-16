@@ -9,6 +9,10 @@ const exactVersion = value => typeof value === 'string' && /^(0|[1-9]\d*)\.(0|[1
 function parseDeclaration(value) {
   if (typeof value !== 'string') return undefined
   if (value === '*') return () => true
+  const bounded = /^>=(\S+)\s+<((?:\d+\.){2}\d+)-0$/.exec(value)
+  if (bounded && exactVersion(bounded[1])) {
+    return version => compareHostVersions(version, bounded[1]) >= 0 && compareHostVersions(version, bounded[2]) < 0
+  }
   const lower = /^>=(\S+)$/.exec(value)
   if (lower && exactVersion(lower[1])) return version => compareHostVersions(version, lower[1]) >= 0
   const versions = value.split('||').map(v => v.trim())
@@ -20,11 +24,12 @@ export function inspectUpgradeStatus({ hostTags, pluginManifest }, support = pol
   const supported = validatePolicy(support)
   if (!hostTags || !exactVersion(hostTags.latest)
       || !exactVersion(hostTags.next)) throw new Error('Registry must return exact latest/next host identities')
-  if (pluginManifest?.name !== '@nanmicoder/dsh-agent-teams' || !exactVersion(pluginManifest.version)) throw new Error('Registry plugin identity mismatch')
+  if (pluginManifest?.name !== '@fish-under-sea/dsh-agent-teams-fish' || !exactVersion(pluginManifest.version)) throw new Error('Registry plugin identity mismatch')
   const channels = Object.fromEntries(['latest', 'next'].filter(tag => hostTags[tag]).map(tag => [tag, hostTags[tag]]))
   const unverifiedChannels = Object.entries(channels).filter(([, version]) => !supported.includes(version)).map(([channel, version]) => ({ channel, version }))
-  const fields = Object.hasOwn(pluginManifest.engines ?? {}, 'dsh')
-    ? { 'engines.dsh': pluginManifest.engines.dsh }
+  const dshRange = Object.hasOwn(pluginManifest.engines ?? {}, 'dsh') ? pluginManifest.engines.dsh : undefined
+  const fields = dshRange !== undefined
+    ? { 'engines.dsh': dshRange }
     : Object.fromEntries([
       ...requiredHostPeers.filter(name => name.startsWith('@deepseek-ai/dsh-')),
       ...Object.keys(pluginManifest.peerDependencies ?? {}).filter(name => name === '@deepseek-ai/dsh' || name.startsWith('@deepseek-ai/dsh-')),
@@ -35,7 +40,13 @@ export function inspectUpgradeStatus({ hostTags, pluginManifest }, support = pol
   // Users on these host channels cannot install the published plugin at all.
   const blockedChannels = unrecognizedDeclarations.length ? null
     : Object.entries(channels).filter(([, version]) => !accepted(version)).map(([channel, version]) => ({ channel, version }))
-  const unpublishedSupport = unrecognizedDeclarations.length ? null : supported.filter(version => !accepted(version))
+  const boundedTrackFloor = typeof dshRange === 'string' && /^>=0\.3\.\d+(?:-\S+)?\s+<0\.4\.0-0$/.test(dshRange)
+    ? '0.3.0-rc.2'
+    : undefined
+  const activeSupport = boundedTrackFloor
+    ? supported.filter(version => compareHostVersions(version, boundedTrackFloor) >= 0)
+    : supported
+  const unpublishedSupport = unrecognizedDeclarations.length ? null : activeSupport.filter(version => !accepted(version))
   return {
     needsAttention: unverifiedChannels.length > 0 || unrecognizedDeclarations.length > 0 || blockedChannels?.length > 0 || unpublishedSupport?.length > 0,
     hostChannels: channels,
@@ -53,7 +64,7 @@ export async function fetchUpgradeStatus(fetcher = fetch, support = policy) {
   }
   const [hostTags, pluginManifest] = await Promise.all([
     read('-/package/@deepseek-ai%2Fdsh/dist-tags'),
-    read('@nanmicoder%2Fdsh-agent-teams/latest'),
+    read('@fish-under-sea%2Fdsh-agent-teams-fish/latest'),
   ])
   return inspectUpgradeStatus({ hostTags, pluginManifest }, support)
 }

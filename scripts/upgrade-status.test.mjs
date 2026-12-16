@@ -5,7 +5,7 @@ import { inspectUpgradeStatus, fetchUpgradeStatus } from './upgrade-status.mjs'
 import { policy } from './compatibility.mjs'
 
 const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-const fixture = () => ({ hostTags: { latest: policy.recommendedHost, next: '0.2.1-rc.3' }, pluginManifest: structuredClone(pkg) })
+const fixture = () => ({ hostTags: { latest: policy.recommendedHost, next: '0.3.0-rc.2' }, pluginManifest: structuredClone(pkg) })
 
 test('a known supported and published combination has no declaration gap', () => {
   const result = inspectUpgradeStatus(fixture())
@@ -41,11 +41,11 @@ test('same plugin version does not hide support merged into source but absent on
 
 test('a new upstream host is installable but still asks maintainers to run the matrix', () => {
   const input = fixture(), before = structuredClone(policy)
-  input.hostTags.next = '0.2.1-rc.999'
+  input.hostTags.next = '0.3.0-rc.999'
   const result = inspectUpgradeStatus(input)
   assert.equal(result.needsAttention, true)
   assert.deepEqual(result.blockedChannels, [])
-  assert.deepEqual(result.unverifiedChannels, [{ channel: 'next', version: '0.2.1-rc.999' }])
+  assert.deepEqual(result.unverifiedChannels, [{ channel: 'next', version: '0.3.0-rc.999' }])
   assert.deepEqual(policy, before)
 })
 
@@ -61,6 +61,9 @@ test('engines precedence, missing declarations and unfamiliar ranges cannot repo
   // Without engines.dsh (hosts before 0.2.1-alpha.4 and older manifests) every DSH peer must be readable.
   const input = fixture()
   delete input.pluginManifest.engines.dsh
+  for (const name of Object.keys(input.pluginManifest.peerDependencies)) {
+    if (name.startsWith('@deepseek-ai/dsh-')) input.pluginManifest.peerDependencies[name] = '*'
+  }
   assert.equal(inspectUpgradeStatus(input).needsAttention, false, '* peers accept every host')
   delete input.pluginManifest.peerDependencies['@deepseek-ai/dsh-agent']
   assert.deepEqual(inspectUpgradeStatus(input).unrecognizedDeclarations, ['@deepseek-ai/dsh-agent'])

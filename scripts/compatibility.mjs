@@ -122,7 +122,7 @@ export function validatePackageCompatibility(pkg, input = policy, workspace = wo
       if (version !== baseline) throw new Error(`${name} override must match the development host ${baseline}`)
     }
   }
-  const acceptedPeerRanges = [`^${baseline}`, '^0.2.2-rc.3']
+  const acceptedPeerRanges = [`^${baseline}`, '^0.3.0-rc.1', '^0.3.0-rc.2', '^0.2.2-rc.3']
   for (const [name, range] of Object.entries(pkg.peerDependencies ?? {})) {
     if (name === '@deepseek-ai/dsh' || name.startsWith('@deepseek-ai/dsh-')) {
       const declared = range.split('||').map(value => value.trim())

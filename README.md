@@ -14,7 +14,7 @@
   <img alt="Node" src="https://img.shields.io/badge/Node-%3E%3D24.9-339933?style=flat-square">
 </p>
 
-<p><b>3.1.0 · 同步上游 v0.1.33 · AgentTeams 多智能体团队协作插件，内置十八厂商头像与品牌徽标。</b></p>
+<p><b>4.0.0 · 同步上游 v0.1.34 · AgentTeams 多智能体团队协作插件，内置十八厂商头像与品牌徽标。</b></p>
 
 </div>
 
@@ -34,16 +34,16 @@
 
 ```sh
 # 聚合安装（推荐，含全部成员）
-dsh plugin --profile <profile> add @fish-under-sea/dsh-fish@3.1.0
+dsh plugin --profile <profile> add @fish-under-sea/dsh-fish@4.0.0
 
 # 或单独安装本成员
-dsh plugin --profile <profile> add @fish-under-sea/dsh-agent-teams-fish@3.1.0
+dsh plugin --profile <profile> add @fish-under-sea/dsh-agent-teams-fish@4.0.0
 ```
 
 聚合包已包含本成员，不要重复挂载。安装后重启 DSH；桌面端无 CLI 时请在插件管理器添加同名包。
 
-- **Node.js 要求**：`>=24.9`
-- **推荐宿主**：`0.2.2-rc.5`（兼容 `>=0.2.2-rc.3 <0.3.0-0`，拒绝 `0.3.0-alpha.1` 等下一主线预发布；`0.2.2-rc.3`、`0.2.2-rc.4` 等旧版本仍在支持列表内）
+- **Node.js 要求**：`^24.22.3 || >=26.13.1`
+- **推荐宿主**：`0.3.0-rc.2`（兼容 `>=0.3.0-rc.2 <0.4.0-0`，拒绝 `0.4.0-alpha.1` 等下一主线预发布；`0.2.2-rc.5`、`0.3.0-rc.1` 等旧版本仍在支持列表内）
 - **权威兼容表**：精确支持列表以 [compatibility.json](compatibility.json) 为唯一事实源，不以桌面应用版本推断核心版本。
 
 ## 📖 迁移与配置
@@ -67,9 +67,9 @@ pnpm --filter @fish-under-sea/dsh-agent-teams-fish verify
 
 ## 🤝 来源、发布记录与许可
 
-基于 [NanmiCoder/dsh-agent-teams](https://github.com/NanmiCoder/dsh-agent-teams)（原作者 Relakkes / 程序员阿江，MIT）。完整保留上游 README、NOTICE 与历史发布说明。本版源码基线已同步至上游 tag **v0.1.33**，与聚合包 `dsh-fish` 统一版本号演进。
+基于 [NanmiCoder/dsh-agent-teams](https://github.com/NanmiCoder/dsh-agent-teams)（原作者 Relakkes / 程序员阿江，MIT）。完整保留上游 README、NOTICE 与历史发布说明。本版源码基线已同步至上游 tag **v0.1.34**，与聚合包 `dsh-fish` 统一版本号演进。
 
-- [3.1.0](release-notes/v3.1.0.md)
+- [4.0.0](release-notes/v4.0.0.md)
 - [2.0.0](release-notes/v2.0.0.md)
 - [1.1.0](release-notes/v1.1.0.md)
 - [1.0.2](release-notes/v1.0.2.md)

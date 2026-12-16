@@ -16,6 +16,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { AgentToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { join } from 'node:path'
 import { appendTeamEvent, captainSessionOf } from './events.ts'
@@ -773,10 +774,21 @@ export function registerAgentTeamsTools(ctx: Context, config: ToolsConfig): Agen
   /** Step-time admission shared by every `agent_teams_*` tool. */
   const teamEnabled = (agent: Agent | undefined): boolean =>
     agent === undefined ? false : (config.isTeamEnabled?.(agent) ?? true)
-  const registerTool = (definition: ToolDefinition): (() => void) =>
-    // Harness 0.2.3-alpha.4+ defaults tools without `environment` to local-only,
-    // failing remote-environment sessions with ENVIRONMENT_UNSUPPORTED.
-    ctx.tools.register(Object.assign(definition, { environment: 'independent' }), { when: ({ agent }) => teamEnabled(agent) })
+  const toolsService = ctx.tools as Context['tools'] & { include?: (registry: AgentToolRegistry) => () => void }
+  const useAgentRegistry = config.isTeamEnabled !== undefined && typeof toolsService.include === 'function'
+  const agentTools = useAgentRegistry ? new AgentToolRegistry() : undefined
+  const registeredToolNames: string[] = []
+  const registerTool = (definition: ToolDefinition): void => {
+    // Team calls resolve their own workspace. Harness 0.2.3-alpha.4+ uses `environment`,
+    // and Harness 0.3 renamed `environment` to `host`.
+    const tagged = Object.assign(definition, { environment: 'independent', host: 'independent' } as const)
+    if (agentTools !== undefined) {
+      agentTools.register(tagged)
+      registeredToolNames.push(tagged.name)
+      return
+    }
+    ctx.tools.register(tagged)
+  }
 
   async function dispatchMember(captain: Agent, teamId: string, memberName: string, text: string, signal: AbortSignal, mode: 'queue' | 'steer', attemptId?: string): Promise<boolean> {
     const root = stateRootOf(workspaceOf(captain), config)
@@ -3030,6 +3042,28 @@ export function registerAgentTeamsTools(ctx: Context, config: ToolsConfig): Agen
       await archiveTeamDir(stateRoot, fresh.id)
     })
     return { ok: true as const, teamId, teamName: prepared.teamName }
+  }
+
+  if (agentTools !== undefined && typeof toolsService.include === 'function') {
+    const sync = (agent: Agent): void => {
+      agentTools.set(agent, teamEnabled(agent) ? registeredToolNames : [])
+    }
+    const syncAll = (): void => {
+      const list = (ctx.agents as { list?: () => readonly Agent[] } | undefined)?.list
+      if (typeof list !== 'function') return
+      for (const agent of list.call(ctx.agents)) sync(agent)
+    }
+    ctx.on('agent/created', ({ agent }) => { sync(agent); return undefined })
+    ctx.on('subagent/start', ({ id }) => {
+      const child = ctx.agents.get(id)
+      if (child !== undefined) sync(child)
+    })
+    ctx.on('session/event', (_session, event) => {
+      if ((event.type as string) === 'team/mode') syncAll()
+    }, { global: true })
+    ctx.on('agent/disposed', syncAll)
+    toolsService.include(agentTools)
+    syncAll()
   }
 
   const runtime: AgentTeamsRuntime = {

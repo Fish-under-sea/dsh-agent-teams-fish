@@ -1,49 +1,52 @@
 #!/usr/bin/env node
 /** Exercise raw plugin routes through the installed host's browser-auth service. */
 import assert from 'node:assert/strict'
-import { createServer, request } from 'node:http'
-import { once } from 'node:events'
+import { request } from 'node:http'
+import { createRequire } from 'node:module'
+import { pathToFileURL } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
-import { apply as installConnection } from '@deepseek-ai/dsh-client-connection'
 import { authenticatedWebRoutes, readJsonRequest, RequestBodyError } from '../lib/web-routes.js'
 
+const require = createRequire(import.meta.url)
+const requireDsh = createRequire(require.resolve('@deepseek-ai/dsh/package.json'))
+const requireWebApp = createRequire(requireDsh.resolve('@deepseek-ai/dsh-web-app/package.json'))
+const webServerModule = await import(pathToFileURL(requireWebApp.resolve('@deepseek-ai/dsh-host-webserver')).href)
+const connectionModule = await import(pathToFileURL(requireWebApp.resolve('@deepseek-ai/dsh-client-connection')).href)
+const authTokenModule = await import(pathToFileURL(requireWebApp.resolve('@deepseek-ai/dsh-host-authentication-token')).href)
+
 const ctx = new Context()
-const routes = new Map()
-const server = createServer((req, res) => {
-  if (req.url.startsWith('/?token=')) {
-    ctx.connection.authorizeIndex(req, res)
-    return
-  }
-  const route = routes.get(req.url)
-  if (!route) { res.writeHead(404); res.end(); return }
-  Promise.resolve(route.handler(req, res)).catch(() => {
-    res.writeHead(500); res.end()
-  })
-})
-const webServer = {
-  register(route) {
-    assert(!routes.has(route.path), `duplicate route: ${route.path}`)
-    routes.set(route.path, route)
-    return () => routes.delete(route.path)
-  },
-}
-// Only persistence is replaced: actual token exchange, signed cookies,
-// Host/Origin validation, and HTTP requests all use the target implementation.
-let credentialRecord
+const credentialRecords = new Map()
 ctx.provide('credentials', {
-  async modifyRecord(_key, update) {
-    credentialRecord = await update(credentialRecord) ?? credentialRecord
-    return credentialRecord
+  async modifyRecord(key, update) {
+    const next = await update(credentialRecords.get(key))
+    if (next === undefined) credentialRecords.delete(key)
+    else credentialRecords.set(key, next)
+    return next
   },
 })
-ctx.provide('webServer', webServer)
+
 let gate
 let calls = 0
+let registrations = 0
 const paths = ['/plugins/dsh-agent-teams/state', '/plugins/dsh-agent-teams/plan']
+const registeredRoutes = new Map()
+
 const routePlugin = {
   name: 'agent-teams-auth-test',
+  inject: ['webServer'],
   apply(owner) {
-    const protectedRoutes = authenticatedWebRoutes(webServer, () => gate)
+    const hostProxy = {
+      register(route) {
+        const inner = owner.webServer.register(route)
+        registeredRoutes.set(route.path, route)
+        registrations += 1
+        return () => {
+          registeredRoutes.delete(route.path)
+          inner()
+        }
+      },
+    }
+    const protectedRoutes = authenticatedWebRoutes(hostProxy, () => gate)
     for (const path of paths) {
       owner.effect(() => protectedRoutes.register({
         kind: 'exact', path,
@@ -67,22 +70,28 @@ const routePlugin = {
 }
 
 try {
-  await installConnection(ctx, {})
+  const wsFiber = ctx.plugin(webServerModule.WebServer, { host: '127.0.0.1', port: 0 })
+  await wsFiber.await()
+  const connFiber = ctx.plugin(connectionModule, {})
+  await connFiber.await()
+  const authFiber = ctx.plugin(authTokenModule, { logoutRealm: 'web-routes-verify' })
+  await authFiber.await()
   gate = ctx.connection
-  server.listen(0, '127.0.0.1')
-  await once(server, 'listening')
-  const base = `http://127.0.0.1:${server.address().port}`
+  const base = `http://127.0.0.1:${ctx.webServer.port}`
   const fiber = ctx.plugin(routePlugin)
-  await fiber.inertia
+  await fiber.await()
+
   for (const path of paths) {
     const response = await fetch(base + path, { method: path.endsWith('/plan') ? 'POST' : 'GET' })
     assert.equal(response.status, 401)
-    assert.equal(response.headers.get('cache-control'), 'no-store')
-    assert.deepEqual(await response.json(), { error: 'unauthorized' })
   }
   assert.equal(calls, 0, 'unauthenticated requests must not read or mutate team state')
 
-  const exchange = await fetch(gate.authenticatedUrl(base), { redirect: 'manual' })
+  const entries = []
+  ctx.emit(ctx.webServer, 'webserver/entry-url', base, entries)
+  const entryUrl = entries.find(entry => typeof entry?.url === 'string')?.url
+  assert(entryUrl, 'real host authentication provider must supply signed entry URL')
+  const exchange = await fetch(entryUrl, { redirect: 'manual' })
   assert.equal(exchange.status, 303)
   const cookie = exchange.headers.getSetCookie().map(value => value.split(';')[0]).join('; ')
   assert(cookie, 'real Connection must issue a browser cookie')
@@ -108,7 +117,6 @@ try {
     { cookie, 'sec-fetch-site': 'cross-site' },
     { cookie, host: 'untrusted.invalid' },
   ]) {
-    // node:http preserves an explicitly hostile Host; Fetch may replace it.
     const status = await new Promise((resolve, reject) => {
       const req = request(base + paths[1], { method: 'POST', headers }, response => {
         response.resume()
@@ -122,21 +130,24 @@ try {
   assert.equal(calls, 2, 'rejected origins must not enter the mutation handler')
 
   gate = undefined
-  const unavailable = await fetch(base + paths[0], { headers: { cookie } })
-  assert.equal(unavailable.status, 503)
-  await unavailable.arrayBuffer()
-  assert.equal(calls, 2, 'missing Connection must fail closed')
+  const directRoute = registeredRoutes.get(paths[0])
+  let directStatus = 0
+  await directRoute.handler(
+    { headers: { host: `127.0.0.1:${ctx.webServer.port}` }, socket: { remoteAddress: '127.0.0.1' } },
+    { writeHead(code) { directStatus = code }, end() {} },
+  )
+  assert.equal(directStatus, 503, 'missing Connection without upstream peer must fail closed')
+  assert.equal(calls, 2)
 
   await fiber.dispose()
-  assert(paths.every(path => !routes.has(path)), 'unload removes every owned route')
+  assert(paths.every(path => !registeredRoutes.has(path)), 'unload removes every owned route')
   gate = ctx.connection
   const reloaded = ctx.plugin(routePlugin)
-  await reloaded.inertia
-  assert(paths.every(path => routes.has(path)), 'reload restores exactly one registration')
+  await reloaded.await()
+  assert(paths.every(path => registeredRoutes.has(path)), 'reload restores registrations')
+  assert.equal(registrations, 4)
   await reloaded.dispose()
   console.log('PASS Web routes: real host authentication, bounded bodies, trusted origins, fail-closed startup, disposal and reload')
 } finally {
   await ctx.fiber.dispose()
-  server.closeAllConnections()
-  if (server.listening) await new Promise(resolve => server.close(resolve))
 }

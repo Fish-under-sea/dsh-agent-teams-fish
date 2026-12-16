@@ -5,7 +5,7 @@
  */
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -15,6 +15,8 @@ const require = createRequire(import.meta.url)
 const dshPkgPath = require.resolve('@deepseek-ai/dsh/package.json')
 const dshBinPath = join(dirname(dshPkgPath), 'lib', 'bin.js')
 const dshScopeDir = dirname(dirname(dshPkgPath))
+const reqDsh = createRequire(dshPkgPath)
+const dshWebAppScopeDir = dirname(dirname(reqDsh.resolve('@deepseek-ai/dsh-web-app/package.json')))
 
 function linkDir(target, linkPath) {
   try {
@@ -33,12 +35,19 @@ try {
   const workspace = join(work, 'workspace')
   const tracePath = join(work, 'trace.jsonl')
 
+  const profileScopeDir = join(profile, 'node_modules', '@deepseek-ai')
   mkdirSync(join(profile, 'node_modules', '@fish-under-sea'), { recursive: true })
+  mkdirSync(profileScopeDir, { recursive: true })
   mkdirSync(workspace, { recursive: true })
-  linkDir(dshScopeDir, join(profile, 'node_modules', '@deepseek-ai'))
+  for (const scopeSource of [dshScopeDir, dshWebAppScopeDir]) {
+    for (const entry of readdirSync(scopeSource, { withFileTypes: true })) {
+      const dst = join(profileScopeDir, entry.name)
+      if (!existsSync(dst)) linkDir(join(scopeSource, entry.name), dst)
+    }
+  }
   linkDir(ROOT, join(profile, 'node_modules', '@fish-under-sea', 'dsh-agent-teams-fish'))
 
-  const hasAuthToken = existsSync(join(dshScopeDir, 'dsh-host-authentication-token', 'package.json'))
+  const hasAuthToken = existsSync(join(profileScopeDir, 'dsh-host-authentication-token', 'package.json'))
   const basePatchPath = join(dshScopeDir, 'dsh-base', 'cordis.patch.yml')
   const baseMountsCompaction = existsSync(basePatchPath) && readFileSync(basePatchPath, 'utf8').includes('@deepseek-ai/dsh-compaction-basic')
   const hasCompactionBasic = !baseMountsCompaction && existsSync(join(dshScopeDir, 'dsh-compaction-basic', 'package.json'))

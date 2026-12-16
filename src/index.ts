@@ -306,7 +306,15 @@ export async function resolveArtwork(
 
 export function apply(ctx: Context, config: Config): void {
   /** True when a native team-mode service is present and the switch is on. */
-  const teamEnabled = (agent: Agent): boolean => nativeTeamMode(ctx)?.isEnabled(agent) ?? true
+  const teamEnabled = (agent: Agent): boolean => {
+    const mode = nativeTeamMode(ctx)
+    if (mode === undefined) return true
+    try {
+      return mode.isEnabled(agent)
+    } catch {
+      return false
+    }
+  }
   const resolved: ToolsConfig = {
     stateDir: config.stateDir ?? '.agent-teams',
     memberProvider: config.memberProvider ?? 'spawn',

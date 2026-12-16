@@ -18,10 +18,16 @@ const modernHarness = deliveryHarness || process.argv.includes('--modern-harness
 const hostQueue = Symbol.for(deliveryHarness ? 'dsh.subagent.deliverPrompt' : 'dsh.subagent.queuePrompt')
 
 async function eventually(predicate) {
+  let lastError
   for (let i = 0; i < 100; i++) {
-    if (await predicate()) return
+    try {
+      if (await predicate()) return
+    } catch (error) {
+      lastError = error
+    }
     await delay(10)
   }
+  if (lastError) throw lastError
   assert.fail('terminal failure did not settle')
 }
 

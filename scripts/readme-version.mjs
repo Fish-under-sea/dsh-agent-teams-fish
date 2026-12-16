@@ -14,7 +14,7 @@ const README_FILES = ['README.md', 'README.en.md']
 // historic by design and will differ from this package's own version, so it is
 // allowed to appear verbatim; every OTHER retired version must stay inside a
 // release-notes link.
-const UPSTREAM_BASELINE_VERSIONS = ['0.1.29', '0.1.33']
+const UPSTREAM_BASELINE_VERSIONS = ['0.1.29', '0.1.34']
 
 // A README may name only the version being released. Older plugin versions stay
 // reachable through their own release-notes links, which every check strips first.
