@@ -330,9 +330,9 @@ export function installMemberModelSelection(
   ref: { current: ModelSelection; assembled?: ModelSelection },
 ): () => void {
   const install = installModelSelection as unknown as (ctx: Context, ref?: unknown) => () => void
-  // 0.2.2-rc.3 keeps the caller-owned selection ref; older hosts ignore the
-  // extra argument, so always forward it instead of guessing by arity.
-  return install(childCtx, ref)
+  // 0.2.1 hosts take (ctx, selectionRef); 0.2.2+ (including 0.4) own selection on
+  // Agent.model and take a single argument. Call each host's declared arity.
+  return install.length >= 2 ? install(childCtx, ref) : install(childCtx)
 }
 
 function boundary(runtime: Context['subagents']): RuntimeBoundary {
@@ -343,7 +343,7 @@ function unsupported(detail: string): never {
   throw new Error(`agent-teams: unsupported Harness subagent contract (${detail}); use an explicitly tested Harness version and a coherent dependency installation`)
 }
 
-declare module '@deepseek-ai/dsh-llm' {
+declare module '@deepseek-ai/dsh-llm/types' {
   interface MessageSourceMap {
     'agent-teams': { readonly kind: 'agent-teams' }
   }

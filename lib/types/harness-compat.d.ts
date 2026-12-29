@@ -98,7 +98,7 @@ export declare function installMemberModelSelection(childCtx: Context, ref: {
     current: ModelSelection;
     assembled?: ModelSelection;
 }): () => void;
-declare module '@deepseek-ai/dsh-llm' {
+declare module '@deepseek-ai/dsh-llm/types' {
     interface MessageSourceMap {
         'agent-teams': {
             readonly kind: 'agent-teams';

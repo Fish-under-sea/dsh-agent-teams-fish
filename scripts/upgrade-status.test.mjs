@@ -5,7 +5,7 @@ import { inspectUpgradeStatus, fetchUpgradeStatus } from './upgrade-status.mjs'
 import { policy } from './compatibility.mjs'
 
 const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-const fixture = () => ({ hostTags: { latest: policy.recommendedHost, next: '0.3.0-rc.2' }, pluginManifest: structuredClone(pkg) })
+const fixture = () => ({ hostTags: { latest: policy.recommendedHost, next: '0.4.0-rc.1' }, pluginManifest: structuredClone(pkg) })
 
 test('a known supported and published combination has no declaration gap', () => {
   const result = inspectUpgradeStatus(fixture())
@@ -41,11 +41,11 @@ test('same plugin version does not hide support merged into source but absent on
 
 test('a new upstream host is installable but still asks maintainers to run the matrix', () => {
   const input = fixture(), before = structuredClone(policy)
-  input.hostTags.next = '0.3.0-rc.999'
+  input.hostTags.next = '0.4.0-rc.999'
   const result = inspectUpgradeStatus(input)
   assert.equal(result.needsAttention, true)
   assert.deepEqual(result.blockedChannels, [])
-  assert.deepEqual(result.unverifiedChannels, [{ channel: 'next', version: '0.3.0-rc.999' }])
+  assert.deepEqual(result.unverifiedChannels, [{ channel: 'next', version: '0.4.0-rc.999' }])
   assert.deepEqual(policy, before)
 })
 

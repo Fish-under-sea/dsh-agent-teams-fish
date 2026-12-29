@@ -40,9 +40,10 @@ export function inspectUpgradeStatus({ hostTags, pluginManifest }, support = pol
   // Users on these host channels cannot install the published plugin at all.
   const blockedChannels = unrecognizedDeclarations.length ? null
     : Object.entries(channels).filter(([, version]) => !accepted(version)).map(([channel, version]) => ({ channel, version }))
-  const boundedTrackFloor = typeof dshRange === 'string' && /^>=0\.3\.\d+(?:-\S+)?\s+<0\.4\.0-0$/.test(dshRange)
-    ? '0.3.0-rc.2'
-    : undefined
+  const boundedMatch = typeof dshRange === 'string'
+    ? /^>=(\d+\.\d+\.\d+(?:-\S+)?)\s+<\d+\.\d+\.\d+-0$/.exec(dshRange)
+    : null
+  const boundedTrackFloor = boundedMatch && exactVersion(boundedMatch[1]) ? boundedMatch[1] : undefined
   const activeSupport = boundedTrackFloor
     ? supported.filter(version => compareHostVersions(version, boundedTrackFloor) >= 0)
     : supported

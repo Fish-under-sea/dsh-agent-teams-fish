@@ -63,3 +63,9 @@
 
 - 追平上游 `v0.1.34`：`tsdown.config.ts` 改用 `meta().stylesheets` 交付隔离样式（保留旧宿主 `installLegacyStyles` 降级），以 `TeamSessionPanel` 替代左侧「团队」入口与输入区按钮，为头像与进度环补充显式尺寸，修复新版 `spawn`/`fork` 成员启动。
 - 适配 `0.3.0-rc.2` 工具与槽位契约：通过 `@deepseek-ai/dsh-tools/pipeline` 的 `AgentToolRegistry` + `ctx.tools.include()` 实现「启用AgentTeam」按会话动态显隐，`registerTool` 同时声明 `environment` 与 `host: 'independent'`，复用官方 `ModelMenuOptions` 类型。
+
+## 5.0.0：适配 DSH 0.4.0-rc.1（保持 MIT v0.1.34 上游基线）
+
+- 新增 `src/workspace-roots.ts` 适配 DSH 0.4 工作区多目录环境（`workspaceRegistry.environments`）并保留旧宿主 `workspace.path` 兜底，修复 `/plugins/dsh-agent-teams/state` 与冷恢复控制路由。
+- 成员模型回退适配 `agent/request-finish`（兼容旧 `agent/request-error` 并加防重入守卫）、`installModelSelection` 参量自适应与 `BrowserRequestGate` 503 码；`MessageSourceMap` 声明迁移至 `@deepseek-ai/dsh-llm/types`；「启用AgentTeam」开关同步写入 `agent-team.defaultEnabled` 沿用至新会话。
+- 上游 `NanmiCoder/dsh-agent-teams` 在 `v0.1.34` 之后未有功能代码更新（仅许可证变更提交），本版保持 MIT `v0.1.34` 基线并独立完成 DSH `0.4.0-rc.1` 适配。

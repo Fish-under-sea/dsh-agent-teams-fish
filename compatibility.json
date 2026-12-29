@@ -1,11 +1,15 @@
 {
   "schemaVersion": 1,
-  "recommendedHost": "0.3.0-rc.2",
+  "recommendedHost": "0.4.0-rc.1",
   "previewTag": "next",
   "supportedHosts": [
     {
-      "version": "0.3.0-rc.2",
+      "version": "0.4.0-rc.1",
       "track": "recommended"
+    },
+    {
+      "version": "0.3.0-rc.2",
+      "track": "preview"
     },
     {
       "version": "0.3.0-rc.1",

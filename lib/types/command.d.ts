@@ -2,7 +2,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import { type UserMessage } from '@deepseek-ai/dsh-llm';
 import { type TeamProfileConfig, type AgentTeamsInvocation } from './profiles.ts';
 export declare const AGENT_TEAMS_COMMAND = "agent-teams";
-declare module '@deepseek-ai/dsh-llm' {
+declare module '@deepseek-ai/dsh-llm/types' {
     interface MessageSourceMap {
         'agent-teams-command': {
             readonly kind: 'agent-teams-command';

@@ -19,6 +19,7 @@ import css from './AgentTeamToggle.module.css'
 /** Props supplied by the official model-options list slot plus our locale. */
 export type AgentTeamToggleProps = PropsRuntime<'conversation.input.model.options'> & {
   t: AgentTeamsTranslate
+  persistDefault?: (enabled: boolean) => Promise<void>
 }
 
 interface AgentTeamModeProjection {
@@ -56,8 +57,12 @@ export function AgentTeamToggle(props: AgentTeamToggleProps): ReactNode {
 
   const select = (enabled: boolean): void => {
     setPending(true)
-    void selectTeamMode(sessionId, enabled).then((failure) => {
-      if (failure !== null) props.reportFailure(t('mode.failed', { message: failure }))
+    void selectTeamMode(sessionId, enabled).then(async (failure) => {
+      if (failure !== null) {
+        props.reportFailure(t('mode.failed', { message: failure }))
+        return
+      }
+      await props.persistDefault?.(enabled).catch(() => {})
     }, (error: unknown) => {
       props.reportFailure(t('mode.failed', { message: error instanceof Error ? error.message : String(error) }))
     }).finally(() => { setPending(false) })

@@ -13,6 +13,7 @@ import type { AgentTeamsTranslate } from './locales.js';
 /** Props supplied by the official model-options list slot plus our locale. */
 export type AgentTeamToggleProps = PropsRuntime<'conversation.input.model.options'> & {
     t: AgentTeamsTranslate;
+    persistDefault?: (enabled: boolean) => Promise<void>;
 };
 /** Read and change the Fish AgentTeams selection for root Sessions only. */
 export declare function AgentTeamToggle(props: AgentTeamToggleProps): ReactNode;

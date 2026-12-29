@@ -146,10 +146,22 @@ async function fixture(t, { captainStatus = 'idle', fallback, captainOffline = f
     retryState = projection.apply(retryState, { type, data })
   }
   const failure = { code: 'STREAM_CLOSED', message: 'SSE stream ended without [DONE]' }
-  const payload = (policy, code = failure.code, signal = new AbortController().signal) => ({
-    agent: child, turn: 1, step: 0, provider: 'fake', failure: { ...failure, code }, retryPolicy: policy, signal,
-  })
+  const payload = (policy, code = failure.code, signal = new AbortController().signal) => {
+    const failed = { ...failure, code }
+    return {
+      agent: child,
+      turn: 1,
+      step: 0,
+      provider: 'fake',
+      config: { provider: 'fake' },
+      failure: failed,
+      reason: { kind: 'error', failure: failed },
+      retryPolicy: policy,
+      signal,
+    }
+  }
   const memberError = (value, next = async () => undefined) => listeners.get('agent/request-error')?.(value, next) ?? next()
+  const memberFinish = (value, next = async () => undefined) => listeners.get('agent/request-finish')?.(value, next) ?? next()
   const settleSilently = () => {
     // The real driver settles after emitting agent/error. Deliberately omit
     // agent/status so recovery cannot depend on that edge reaching the plugin.
@@ -158,14 +170,14 @@ async function fixture(t, { captainStatus = 'idle', fallback, captainOffline = f
   }
   settleOnCleanup = settleSilently
   return {
-    stateRoot, steers, deliveries, warnings, listeners, child, sessionEvents, memberError, payload, settleSilently, recovery, dispose,
+    stateRoot, steers, deliveries, warnings, listeners, child, sessionEvents, memberError, memberFinish, payload, settleSilently, recovery, dispose,
     turnEvent(type, data) {
       pendingFailures.push(listeners.get('session/event')?.(child.session, { type, data }))
     },
     state: () => readTeam(stateRoot, 'team'),
     mailbox: () => readMailbox(stateRoot, 'team', 'captain'),
     unread: () => readUnreadMailbox(stateRoot, 'team', 'captain'),
-    retry: (policy, code) => { const value = payload(policy, code); return retryHandler(value, () => memberError(value)) },
+    retry: (policy, code) => { const value = payload(policy, code); return retryHandler(value, () => memberFinish(value)) },
     terminal({ settle = true, turn = 1 } = {}) {
       pendingFailures.push(listeners.get('agent/error')?.({ agent: child, turn, step: 0, error: new LlmError(failure.message, failure.code) }))
       if (settle) settleSilently()
@@ -473,4 +485,30 @@ await test('a removed member whose turn dies with agent/error still records a se
   assert.equal(after.tasks[0].output, 'already landed')
   assert.equal(h.deliveries.length, 0)
   assert.match((await h.mailbox())[0].content, /No open attempt was owned; no task state was changed/)
+})
+
+await test('DSH 0.4 agent/request-finish ignores completed turns and switches once on error/aborted failures', async t => {
+  const fallback = { provider: 'backup', model: 'backup-model' }
+  const h = await fixture(t, { fallback, nativeRecovery: true })
+  let delegated = 0
+  const completedPayload = {
+    agent: h.child,
+    turn: 1,
+    step: 0,
+    config: { provider: 'fake' },
+    reason: { kind: 'completed' },
+    signal: new AbortController().signal,
+  }
+  assert.equal(await h.memberFinish(completedPayload, async () => { delegated++; return undefined }), undefined)
+  assert.equal(delegated, 1)
+  assert.equal((await h.state()).members[0].fallbackActive, undefined)
+  const abortedNoFailure = { ...completedPayload, reason: { kind: 'aborted' } }
+  assert.equal(await h.memberFinish(abortedNoFailure, async () => { delegated++; return undefined }), undefined)
+  assert.equal(delegated, 2)
+  assert.equal((await h.state()).members[0].fallbackActive, undefined)
+  assert.equal(await h.memberFinish(h.payload(undefined, 'AUTH')), undefined)
+  assert.equal((await h.state()).members[0].fallbackActive, true)
+  assert.deepEqual(h.recovery[1], { selection: fallback })
+  assert.equal(await h.memberError(h.payload(undefined, 'AUTH'), async () => { delegated++; return undefined }), undefined)
+  assert.equal(delegated, 3)
 })
